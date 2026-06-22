@@ -1,10 +1,13 @@
 "use client";
 
 import { useEffect, useRef, useState, useCallback } from "react";
+import Link from "next/link";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { ClientTime } from "@/components/ClientTime";
 import { StatCard } from "@/components/StatCard";
 import { AgentGraph } from "@/components/AgentGraph";
+import { GraphVisualization } from "@/components/GraphVisualization";
+import { TelemetryDashboard } from "@/components/TelemetryDashboard";
 import { SequenceTimeline } from "@/components/SequenceTimeline";
 import { RiskHeatmap } from "@/components/RiskHeatmap";
 import {
@@ -17,7 +20,7 @@ import {
   WsEvent,
 } from "@/lib/api";
 
-type Tab = "overview" | "graph" | "tools" | "timeline" | "heatmap" | "risk" | "memory";
+type Tab = "overview" | "graph" | "constellation" | "telemetry" | "tools" | "timeline" | "heatmap" | "risk" | "memory";
 
 const TYPE_COLORS: Record<string, string> = {
   tool_call: "text-yellow-400",
@@ -361,7 +364,7 @@ const RISK_FACTOR_META: Array<{
 
 function parseFactor(text: string) {
   return RISK_FACTOR_META.find((m) => m.match.test(text))
-    ?? { icon: "•", color: "text-gray-400", weight: 0 };
+    ?? { icon: "•", color: "text-gray-400", weight: 0, description: "" };
 }
 
 function RiskScoreBar({ score }: { score: number }) {
@@ -708,7 +711,7 @@ function MemoryTab() {
                     )}
                     {row.source === "event" && (
                       <span className="px-1.5 py-0.5 rounded border text-[9px] font-mono bg-blue-950 border-blue-800 text-blue-400">
-                        sdk
+                        memory
                       </span>
                     )}
                     {row.source === "vectordb" && (
@@ -768,13 +771,15 @@ export default function Dashboard() {
   const overviewLoading = !seedLoaded && wsEvents.length === 0;
 
   const tabs: { id: Tab; label: string }[] = [
-    { id: "overview",  label: "Overview" },
-    { id: "graph",     label: "Graph" },
-    { id: "tools",     label: "Tools" },
-    { id: "timeline",  label: "Timeline" },
-    { id: "heatmap",   label: "Heatmap" },
-    { id: "risk",      label: "Risk" },
-    { id: "memory",    label: "Memory" },
+    { id: "overview",      label: "Overview" },
+    { id: "graph",         label: "Graph" },
+    { id: "constellation", label: "3D Graph" },
+    { id: "telemetry",     label: "Telemetry" },
+    { id: "tools",         label: "Tools" },
+    { id: "timeline",      label: "Timeline" },
+    { id: "heatmap",       label: "Heatmap" },
+    { id: "risk",          label: "Risk" },
+    { id: "memory",        label: "Memory" },
   ];
 
   // Derived metrics from combined events
@@ -822,6 +827,19 @@ export default function Dashboard() {
               )}
             </>
           )}
+          <span className="text-gray-600">|</span>
+          <Link
+            href="/settings/integrations"
+            className="flex items-center gap-1 text-gray-500 hover:text-gray-300 transition-colors"
+            title="AI Telemetry integrations"
+          >
+            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
+                d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+            </svg>
+            <span className="hidden sm:block">Settings</span>
+          </Link>
         </div>
       </header>
 
@@ -970,6 +988,22 @@ export default function Dashboard() {
             </div>
           </div>
         )}
+
+        {/* 3D CONSTELLATION */}
+        {tab === "constellation" && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between">
+              <h1 className="text-lg font-semibold">3D Constellation</h1>
+              <span className="text-xs text-gray-500">WebGL force-graph · interactions + resources overlay</span>
+            </div>
+            <div className="h-[680px] border border-gray-700 rounded-lg overflow-hidden bg-[#070b14]">
+              <GraphVisualization refreshKey={events.length} />
+            </div>
+          </div>
+        )}
+
+        {/* TELEMETRY */}
+        {tab === "telemetry" && <TelemetryDashboard />}
 
         {/* TOOLS */}
         {tab === "tools" && <ToolsTab />}

@@ -296,6 +296,15 @@ async def _write_event(ev: EventIn) -> EventOut:
         except Exception as exc:
             log.warning("Tool upsert failed: %s", exc)
 
+    # ── Unified telemetry bridge (best-effort) ────────────────────────────────
+    # Fold SDK events into a per-session UnifiedAgentInteraction so in-house
+    # agents appear in the Telemetry tab as source='custom'.
+    try:
+        from app.telemetry import bridge_event
+        await bridge_event(ev, event_id)
+    except Exception as exc:
+        log.warning("Telemetry bridge failed (event %s): %s", event_id, exc)
+
     # ── WebSocket broadcast ───────────────────────────────────────────────────
     ws_payload = {
         "id":         event_id,

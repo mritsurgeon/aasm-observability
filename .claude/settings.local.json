@@ -1,10 +1,13 @@
 {
   "permissions": {
+    "allow": [
+      "Read(//Users/ian/AASM - AI Agent Security Monitoring /backend/app/**)",
+      "Bash(ls -la /Users/ian/ | grep -i aasm)",
+      "Read(//Users/ian/**)",
+      "Bash(python3 -c \"import os; print\\(os.listdir\\('AASM - AI Agent Security Monitoring'\\)\\)\")"
+    ],
     "additionalDirectories": [
       "/Users/ian/AASM - AI Agent Security Monitoring "
-    ],
-    "allow": [
-      "Read(//Users/ian/AASM - AI Agent Security Monitoring /backend/app/**)"
     ]
   }
 }

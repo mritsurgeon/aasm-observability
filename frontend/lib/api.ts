@@ -16,6 +16,16 @@ async function post<T>(path: string, body: unknown): Promise<T> {
   return res.json();
 }
 
+async function put<T>(path: string, body: unknown): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(`PUT ${path} → ${res.status}`);
+  return res.json();
+}
+
 export const api = {
   health:        () => get<{ status: string; version: string }>("/health"),
   recentEvents:  () => get<{ count: number; events: WsEvent[] }>("/events/recent"),
@@ -42,6 +52,30 @@ export const api = {
     if (params.limit)    q.set("limit",    String(params.limit));
     return get<EventRecord[]>(`/events?${q.toString()}`);
   },
+
+  // ── Unified telemetry (Epic 2) ──────────────────────────────────────────────
+  telemetryGraph: (limit = 500) => get<ForceGraphData>(`/telemetry/graph?limit=${limit}`),
+  telemetryAgents: () => get<{ agents: TelemetryAgent[] }>("/telemetry/agents"),
+  telemetryInteractions: (params: {
+    source?: AgentSource; agent_name?: string; status?: string; reveal?: boolean; limit?: number;
+  } = {}) => {
+    const q = new URLSearchParams();
+    if (params.source)     q.set("source",     params.source);
+    if (params.agent_name) q.set("agent_name", params.agent_name);
+    if (params.status)     q.set("status",     params.status);
+    if (params.reveal)     q.set("reveal",     "true");
+    if (params.limit)      q.set("limit",      String(params.limit));
+    return get<InteractionsResponse>(`/telemetry/interactions?${q.toString()}`);
+  },
+  telemetryInteraction: (id: string, reveal = false) =>
+    get<UnifiedInteraction>(`/telemetry/interactions/${encodeURIComponent(id)}?reveal=${reveal}`),
+  toolMatrix: (source?: AgentSource) =>
+    get<{ tools: ToolMatrixRow[] }>(`/telemetry/tool-matrix${source ? `?source=${source}` : ""}`),
+  getIntegrations: () => get<IntegrationsState>("/telemetry/integrations"),
+  saveIntegration: (kind: IntegrationKind, body: IntegrationPayload) =>
+    put<IntegrationEntry & { kind: string }>(`/telemetry/integrations/${kind}`, body),
+  testIntegration: (kind: IntegrationKind, body: IntegrationPayload) =>
+    post<{ ok: boolean; detail: string }>(`/telemetry/integrations/${kind}/test`, body),
 };
 
 // ── Graph types ───────────────────────────────────────────────────────────────
@@ -213,4 +247,125 @@ export interface WsEvent {
   type: "tool_call" | "llm_call" | "memory" | "api_call" | "network" | string;
   timestamp: string;
   data: Record<string, unknown>;
+}
+
+// ── Unified telemetry types (Epic 2) ───────────────────────────────────────────
+export type AgentSource = "foundry" | "studio" | "custom" | "m365";
+
+export interface ForceGraphNode {
+  id:    string;
+  name:  string;
+  group: string;   // node label (Agent, Session, Interaction, Tool, …)
+  val:   number;   // relative size
+  color: string;
+  data:  Record<string, unknown>;
+}
+
+export interface ForceGraphLink {
+  id:     string;
+  source: string;
+  target: string;
+  type:   string;
+}
+
+export interface ForceGraphData {
+  nodes:  ForceGraphNode[];
+  links:  ForceGraphLink[];
+  counts: { nodes: number; links: number };
+  error?: string;
+}
+
+export interface ToolInvocation {
+  name:           string;
+  namespace?:     string | null;
+  server?:        string | null;
+  arguments?:     string | null;
+  result?:        string | null;
+  status:         string;
+  latency_ms?:    number | null;
+  error?:         string | null;
+  span_id?:       string | null;
+  parent_span_id?: string | null;
+}
+
+export interface AccessedResource {
+  name?:              string | null;
+  type?:              string | null;
+  id?:                string | null;
+  url?:               string | null;
+  sensitivity_label?: string | null;
+  action?:            string | null;
+}
+
+export interface TraceSpan {
+  span_id:        string;
+  parent_span_id: string | null;
+  name:           string;
+  kind:           string;   // agent|llm|tool|retrieval|internal
+  start_time:     string;
+  end_time:       string | null;
+  duration_ms:    number | null;
+  status:         string;
+  attributes:     Record<string, unknown>;
+}
+
+export interface UnifiedInteraction {
+  interaction_id:    string;
+  trace_id?:         string | null;
+  parent_id?:        string | null;
+  source:            AgentSource;
+  agent_name:        string;
+  agent_id?:         string | null;
+  timestamp:         string;
+  user?:             string | null;
+  application?:      string | null;
+  operation?:        string | null;
+  prompt?:           string | null;
+  completion?:       string | null;
+  model?:            string | null;
+  prompt_tokens?:    number | null;
+  completion_tokens?: number | null;
+  total_tokens?:     number | null;
+  latency_ms?:       number | null;
+  status:            string;
+  error?:            string | null;
+  tools:             ToolInvocation[];
+  accessed_resources: AccessedResource[];
+  spans:             TraceSpan[];
+}
+
+export interface InteractionsResponse {
+  count:        number;
+  reveal:       boolean;
+  interactions: UnifiedInteraction[];
+}
+
+export interface TelemetryAgent {
+  source:     AgentSource;
+  agent_name: string;
+  count:      number;
+}
+
+export interface ToolMatrixRow {
+  tool:           string;
+  server:         string | null;
+  calls:          number;
+  failures:       number;
+  failure_rate:   number;
+  avg_latency_ms: number | null;
+}
+
+// ── Integration config ─────────────────────────────────────────────────────────
+export type IntegrationKind = "otlp" | "eventhub" | "o365";
+
+export interface IntegrationEntry {
+  enabled: boolean;
+  config:  Record<string, string>;
+}
+
+export type IntegrationsState = Record<IntegrationKind, IntegrationEntry>;
+
+export interface IntegrationPayload {
+  enabled: boolean;
+  config:  Record<string, string>;
 }

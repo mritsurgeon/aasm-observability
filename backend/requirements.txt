@@ -4,3 +4,17 @@ pydantic==2.10.6
 httpx==0.28.1
 asyncpg==0.30.0
 neo4j==5.28.1
+
+# ── Unified telemetry pipeline (Epic 2) ──────────────────────────────────────
+# OTLP listener (parse/emit OpenTelemetry traces)
+opentelemetry-sdk==1.29.0
+opentelemetry-exporter-otlp==1.29.0
+# Azure Copilot Studio logs via Event Hub
+azure-eventhub==5.12.1
+# Entra ID auth for the O365 Management Activity API
+azure-identity==1.19.0
+msal==1.31.1
+
+# ── Test deps ────────────────────────────────────────────────────────────────
+pytest==8.3.4
+pytest-asyncio==0.25.2

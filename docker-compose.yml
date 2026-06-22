@@ -37,6 +37,56 @@ services:
     networks:
       - arsp-net
 
+  # Jaeger all-in-one — reference OTLP target + trace UI for local telemetry
+  # testing. Exposes OTLP gRPC (4317) and OTLP/HTTP (4318); UI on 16686.
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686"   # Jaeger UI
+      - "4317:4317"     # OTLP gRPC
+      - "4318:4318"     # OTLP/HTTP
+    networks:
+      - arsp-net
+
+  # Azure Event Hubs emulator — opt-in for local Copilot Studio ingestion tests.
+  # Start with:  docker compose --profile emulators up
+  # Requires the bundled SQL Edge backing store (below) and Config.json.
+  eventhubs-emulator:
+    image: mcr.microsoft.com/azure-messaging/eventhubs-emulator:latest
+    profiles: ["emulators"]
+    environment:
+      ACCEPT_EULA: "Y"
+      BLOB_SERVER: azurite
+      METADATA_SERVER: sqledge
+    ports:
+      - "5672:5672"     # AMQP
+    volumes:
+      - ./infra/eventhubs-emulator-config.json:/Eventhubs_Emulator/ConfigFiles/Config.json
+    depends_on:
+      - sqledge
+      - azurite
+    networks:
+      - arsp-net
+
+  sqledge:
+    image: mcr.microsoft.com/azure-sql-edge:latest
+    profiles: ["emulators"]
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "Aasm_Local_Pass1!"
+    networks:
+      - arsp-net
+
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:latest
+    profiles: ["emulators"]
+    ports:
+      - "10000:10000"   # Blob
+    networks:
+      - arsp-net
+
   backend:
     build:
       context: ./backend
