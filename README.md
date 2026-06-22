@@ -20,11 +20,11 @@ A graph-native observability and security platform for AI agents. Zero-config te
 │  │ /events  │  │ /risk    │  │ /heatmap │  │ /health       │    │
 │  └──────────┘  └──────────┘  └──────────┘  └───────────────┘    │
 │       │                │                                        │
-│  ┌────▼─────┐      ┌───▼────────────────────────────────────┐    │
-│  │PostgreSQL│      │ Neo4j                                  │    │
-│  │ events   │      │ Agent→Session→Tool/LLM/Memory/VectorDB │    │
-│  │ tools    │      │ ExternalSystem/Namespace nodes         │    │
-│  └──────────┘      └────────────────────────────────────────┘    │
+│  ┌────▼─────┐      ┌───▼────────────────────────────────────┐   │
+│  │PostgreSQL│      │ Neo4j                                  │   │
+│  │ events   │      │ Agent→Session→Tool/LLM/Memory/VectorDB │   │
+│  │ tools    │      │ ExternalSystem/Namespace nodes         │   │
+│  └──────────┘      └────────────────────────────────────────┘   │
 └─────────────────────────────────────────────────────────────────┘
                                  │  REST + WebSocket
                                  ▼
