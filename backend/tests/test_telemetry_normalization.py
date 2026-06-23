@@ -10,11 +10,14 @@ import pytest
 from app.services.telemetry_ingestion import (
     AgentType,
     normalize_otlp,
-    normalize_eventhub,
     normalize_purview,
+    normalize_app_insights,
+    normalize_app_insights_foundry,
+    _flatten_gen_ai_messages,
     _otlp_attrs,
     _nano_to_dt,
 )
+from app.services.pollers import _rows_to_records
 
 
 # ── OTLP helpers ──────────────────────────────────────────────────────────────
@@ -122,39 +125,155 @@ def test_otlp_error_status():
     assert ix.error == "rate limited"
 
 
-# ── Event Hub (Copilot Studio) normalization ──────────────────────────────────
+# ── Application Insights (KQL) normalization ──────────────────────────────────
 
-def test_eventhub_flat_customdimensions():
-    record = {
-        "id": "conv-1", "time": "2026-06-22T10:00:00Z", "success": "True",
-        "duration": 250,
-        "customDimensions": {
-            "BotName": "HR Assistant", "BotId": "bot-42", "ChannelId": "msteams",
-            "UserId": "user@contoso.com",
-            "Prompt": "How many vacation days do I have?",
-            "Response": "You have 12 days.",
-            "Model": "gpt-4o-mini",
-            "PromptTokens": "30", "CompletionTokens": "8",
-        },
+def test_app_insights_rows_to_records():
+    payload = {"tables": [{
+        "name": "PrimaryResult",
+        "columns": [{"name": "agent_name"}, {"name": "prompt_tokens"}],
+        "rows": [["Research Agent", 42], ["HR Bot", 7]],
+    }]}
+    records = _rows_to_records(payload)
+    assert records == [
+        {"agent_name": "Research Agent", "prompt_tokens": 42},
+        {"agent_name": "HR Bot", "prompt_tokens": 7},
+    ]
+
+
+def test_app_insights_empty_response():
+    assert _rows_to_records({"tables": []}) == []
+    assert _rows_to_records({}) == []
+
+
+def test_app_insights_foundry_row():
+    row = {
+        "timestamp": "2026-06-22T10:00:00Z", "id": "dep-1", "operation_Id": "trace-1",
+        "agent_name": "Research Agent", "operation": "chat",
+        "model": "gpt-4o", "prompt": "Summarize Q2", "completion": "Revenue rose 12%.",
+        "prompt_tokens": 120, "completion_tokens": 30, "duration_ms": 875.0, "success": True,
     }
-    ix = normalize_eventhub(record)
-    assert ix.source == AgentType.studio
-    assert ix.agent_name == "HR Assistant"
-    assert ix.agent_id == "bot-42"
-    assert ix.user == "user@contoso.com"
-    assert ix.prompt.startswith("How many")
-    assert ix.completion == "You have 12 days."
-    assert ix.model == "gpt-4o-mini"
-    assert ix.prompt_tokens == 30
-    assert ix.latency_ms == 250.0
+    ix = normalize_app_insights(row, source=AgentType.foundry)
+    assert ix.source == AgentType.foundry
+    assert ix.interaction_id == "appinsights-foundry-dep-1"
+    assert ix.trace_id == "trace-1"
+    assert ix.agent_name == "Research Agent"
+    assert ix.model == "gpt-4o"
+    assert ix.prompt == "Summarize Q2"
+    assert ix.total_tokens == 150          # derived when not projected
+    assert ix.latency_ms == 875.0
     assert ix.status == "ok"
 
 
-def test_eventhub_customdimensions_as_json_string():
-    record = {"id": "c2", "customDimensions": '{"BotName": "Bot", "success": "False"}'}
-    ix = normalize_eventhub(record)
-    assert ix.agent_name == "Bot"
+def test_app_insights_studio_row_defaults_and_error():
+    # Minimal Studio row: missing agent name → source-specific default; success=False → error.
+    row = {"itemId": "evt-9", "success": "False", "Question": "Help", "Answer": "Sure"}
+    ix = normalize_app_insights(row, source=AgentType.studio)
+    assert ix.source == AgentType.studio
+    assert ix.interaction_id == "appinsights-studio-evt-9"
+    assert ix.agent_name == "copilot-studio-bot"
+    assert ix.prompt == "Help"
     assert ix.status == "error"
+
+
+def test_app_insights_nested_customdimensions_fallback():
+    row = {"id": "x1", "customDimensions": '{"gen_ai.request.model": "claude", "error": "boom"}'}
+    ix = normalize_app_insights(row, source=AgentType.foundry)
+    assert ix.model == "claude"
+    assert ix.status == "error"
+    assert ix.error == "boom"
+
+
+def test_app_insights_foundry_genai_messages_flattened():
+    # Shape the production Foundry KQL emits: gen_ai message arrays as JSON text.
+    row = {
+        "timestamp": "2026-06-23T15:40:34Z", "id": "trace-1", "operation_Id": "trace-1",
+        "agent_name": "FinanceAgent", "agent_id": "FinanceAgent:2", "operation": "invoke_agent",
+        "model": "grok-4.3", "prompt_tokens": 182, "completion_tokens": 143,
+        "duration_ms": 1200.0, "success": True,
+        "prompt": '[{"role": "system", "parts": [{"type": "text", "content": "You are an agent"}]},'
+                  ' {"role": "user", "parts": [{"type": "text", "content": "help me"}]}]',
+        "completion": '[{"role": "assistant", "parts": [{"type": "text", "content": "Sure!"}]}]',
+    }
+    ix = normalize_app_insights(row, source=AgentType.foundry)
+    assert ix.agent_name == "FinanceAgent"
+    assert ix.prompt == "system: You are an agent\n\nuser: help me"
+    assert ix.completion == "assistant: Sure!"
+    assert ix.total_tokens == 325
+    assert ix.latency_ms == 1200.0
+
+
+def test_app_insights_studio_paired_turn():
+    # Shape the production Studio KQL emits: already-readable text passes through.
+    row = {
+        "timestamp": "2026-06-23T15:46:31Z", "id": "act-9", "operation_Id": "conv-1",
+        "agent_name": "SalesAgent", "user": "pva-studio-abc", "application": "pva-studio",
+        "operation": "DialogTurn", "prompt": "whats our latest sales figures",
+        "completion": "I'm sorry, I couldn't retrieve internal figures.", "duration_ms": 28000.0,
+    }
+    ix = normalize_app_insights(row, source=AgentType.studio)
+    assert ix.source == AgentType.studio
+    assert ix.interaction_id == "appinsights-studio-act-9"
+    assert ix.agent_name == "SalesAgent"
+    assert ix.prompt == "whats our latest sales figures"
+    assert ix.completion.startswith("I'm sorry")
+    assert ix.application == "pva-studio"
+
+
+def test_app_insights_foundry_groups_spans_into_waterfall():
+    # Two spans of one trace (the real Foundry shape) → one interaction + span tree.
+    rows = [
+        {"timestamp": "2026-06-23T15:40:34Z", "operation_Id": "trace-1", "id": "span-agent",
+         "operation_ParentId": "outside-root", "name": "invoke_agent FinanceAgent:2",
+         "duration": 9968.8, "success": True, "op": "invoke_agent", "span_type": "agent",
+         "agent_name": "FinanceAgent", "agent_id": "FinanceAgent:2", "model": "grok-4.3",
+         "input_messages": '[{"role": "user", "parts": [{"type": "text", "content": "help"}]}]',
+         "output_messages": '[{"role": "assistant", "parts": [{"type": "text", "content": "sure"}]}]'},
+        {"timestamp": "2026-06-23T15:40:34.1Z", "operation_Id": "trace-1", "id": "span-chat",
+         "operation_ParentId": "span-agent", "name": "chat grok-4.3",
+         "duration": 9877.0, "success": True, "op": "chat", "span_type": "agent",
+         "agent_name": "FinanceAgent", "model": "grok-4.3",
+         "prompt_tokens": 182, "completion_tokens": 143},
+    ]
+    out = normalize_app_insights_foundry(rows)
+    assert len(out) == 1
+    ix = out[0]
+    assert ix.interaction_id == "appinsights-foundry-trace-1"
+    assert ix.agent_name == "FinanceAgent"
+    assert ix.model == "grok-4.3"
+    assert ix.latency_ms == 9968.8                # root (invoke_agent) duration
+    assert ix.total_tokens == 325                 # pulled from the chat span
+    assert ix.prompt == "user: help"
+    assert ix.completion == "assistant: sure"
+    # full span tree retained for the waterfall, correctly classified + linked
+    assert len(ix.spans) == 2
+    kinds = {s.span_id: s.kind for s in ix.spans}
+    assert kinds == {"span-agent": "agent", "span-chat": "llm"}
+    chat = next(s for s in ix.spans if s.span_id == "span-chat")
+    assert chat.parent_span_id == "span-agent"
+
+
+def test_app_insights_foundry_tool_span_becomes_invocation():
+    rows = [
+        {"timestamp": "2026-06-23T15:40:34Z", "operation_Id": "t2", "id": "root",
+         "operation_ParentId": None, "name": "invoke_agent", "duration": 500, "success": True,
+         "op": "invoke_agent", "span_type": "agent", "agent_name": "ResearchAgent"},
+        {"timestamp": "2026-06-23T15:40:34.2Z", "operation_Id": "t2", "id": "tcall",
+         "operation_ParentId": "root", "name": "execute_tool web_search", "duration": 120,
+         "success": True, "op": "execute_tool", "tool": "web_search"},
+    ]
+    ix = normalize_app_insights_foundry(rows)[0]
+    assert len(ix.spans) == 2
+    assert any(s.kind == "tool" for s in ix.spans)
+    assert len(ix.tools) == 1
+    assert ix.tools[0].name == "web_search"
+
+
+def test_flatten_gen_ai_messages_passthrough_and_parse():
+    assert _flatten_gen_ai_messages(None) is None
+    assert _flatten_gen_ai_messages("plain text") == "plain text"
+    assert _flatten_gen_ai_messages('[{"role": "user", "content": "hi"}]') == "user: hi"
+    # malformed JSON falls back to the raw string
+    assert _flatten_gen_ai_messages("[not json") == "[not json"
 
 
 # ── O365 Management Activity (M365 Copilot) normalization ──────────────────────

@@ -73,8 +73,8 @@ type TestState = { ok: boolean; detail: string } | "loading" | null;
 export default function IntegrationsPage() {
   const base = useApiBase();
   const [state, setState] = useState<IntegrationsState | null>(null);
-  const [eh, setEh]   = useState({ enabled: false, namespace: "", name: "", connection_string: "" });
   const [o3, setO3]   = useState({ enabled: false, tenant_id: "", client_id: "", client_secret: "", graph_enrichment: false });
+  const [ai, setAi]   = useState({ enabled: false, app_id: "", auth_method: "api_key", api_key: "", tenant_id: "", client_id: "", client_secret: "" });
   const [test, setTest] = useState<Record<string, TestState>>({});
   const [saved, setSaved] = useState<Record<string, boolean>>({});
 
@@ -83,13 +83,20 @@ export default function IntegrationsPage() {
       setState(s);
       // Secrets come back as the "[REDACTED]" placeholder. Never load that into
       // the input — an empty field means "keep the stored secret" on save/test.
-      setEh({ enabled: s.eventhub.enabled, namespace: s.eventhub.config.namespace ?? "", name: s.eventhub.config.name ?? "", connection_string: "" });
       setO3({ enabled: s.o365.enabled, tenant_id: s.o365.config.tenant_id ?? "", client_id: s.o365.config.client_id ?? "", client_secret: "", graph_enrichment: !!s.o365.config.graph_enrichment });
+      setAi({
+        enabled: s.appinsights.enabled,
+        app_id: s.appinsights.config.app_id ?? "",
+        auth_method: (s.appinsights.config.auth_method as string) || (s.appinsights.config.tenant_id ? "entra" : "api_key"),
+        api_key: "", tenant_id: s.appinsights.config.tenant_id ?? "",
+        client_id: s.appinsights.config.client_id ?? "", client_secret: "",
+      });
     }).catch(() => {});
   }, []);
 
-  const ehSecretStored = !!state?.eventhub.config.connection_string;
   const o3SecretStored = !!state?.o365.config.client_secret;
+  const aiKeyStored    = !!state?.appinsights.config.api_key;
+  const aiSecretStored = !!state?.appinsights.config.client_secret;
 
   const runTest = async (kind: IntegrationKind, config: Record<string, string | boolean>) => {
     setTest((t) => ({ ...t, [kind]: "loading" }));
@@ -106,6 +113,13 @@ export default function IntegrationsPage() {
     setSaved((s) => ({ ...s, [kind]: true }));
     setTimeout(() => setSaved((s) => ({ ...s, [kind]: false })), 2000);
   };
+
+  // App Insights payload: always the Application ID + the chosen auth method's
+  // fields only, so switching methods doesn't leave stale credentials in play.
+  const aiConfig = (): Record<string, string> =>
+    ai.auth_method === "api_key"
+      ? { app_id: ai.app_id, auth_method: "api_key", api_key: ai.api_key }
+      : { app_id: ai.app_id, auth_method: "entra", tenant_id: ai.tenant_id, client_id: ai.client_id, client_secret: ai.client_secret };
 
   const sdkCode =
 `import arsp_sdk as arsp
@@ -185,26 +199,6 @@ using var tracer = Sdk.CreateTracerProviderBuilder()
           <CodeBlock title="C# / .NET" code={csCode} />
         </Section>
 
-        {/* Event Hub */}
-        <Section title="Azure Event Hub" subtitle="Ingest Copilot Studio / Application Insights logs streamed to an Event Hub.">
-          <div className="grid grid-cols-2 gap-3">
-            <Field label="Namespace" value={eh.namespace} onChange={(v) => setEh({ ...eh, namespace: v })} placeholder="my-namespace" />
-            <Field label="Event Hub Name" value={eh.name} onChange={(v) => setEh({ ...eh, name: v })} placeholder="copilot-studio-logs" />
-          </div>
-          <Field label="Connection String / SAS Key" type="password" value={eh.connection_string} onChange={(v) => setEh({ ...eh, connection_string: v })} placeholder={ehSecretStored ? "•••••••• stored — leave blank to keep" : "Endpoint=sb://…;SharedAccessKey=…"} />
-          <div className="flex items-center gap-3 flex-wrap">
-            <label className="flex items-center gap-1.5 text-xs text-gray-400">
-              <input type="checkbox" checked={eh.enabled} onChange={(e) => setEh({ ...eh, enabled: e.target.checked })} /> Enabled (poll continuously)
-            </label>
-            <button onClick={() => runTest("eventhub", { namespace: eh.namespace, name: eh.name, connection_string: eh.connection_string })}
-              className="px-3 py-1.5 rounded border border-gray-700 bg-gray-800 hover:bg-gray-700 text-xs">Test Connection</button>
-            <button onClick={() => save("eventhub", eh.enabled, { namespace: eh.namespace, name: eh.name, connection_string: eh.connection_string })}
-              className="px-3 py-1.5 rounded border border-blue-700 bg-blue-950 hover:bg-blue-900 text-blue-200 text-xs">Save</button>
-            {saved.eventhub && <span className="text-xs text-green-400">saved ✓</span>}
-            <TestResult kind="eventhub" />
-          </div>
-        </Section>
-
         {/* O365 */}
         <Section title="O365 Activity API" subtitle="Ingest Microsoft 365 Copilot audit (CopilotInteraction) events via the Office 365 Management Activity API.">
           <div className="grid grid-cols-2 gap-3">
@@ -230,6 +224,58 @@ using var tracer = Sdk.CreateTracerProviderBuilder()
               className="px-3 py-1.5 rounded border border-blue-700 bg-blue-950 hover:bg-blue-900 text-blue-200 text-xs">Save</button>
             {saved.o365 && <span className="text-xs text-green-400">saved ✓</span>}
             <TestResult kind="o365" />
+          </div>
+        </Section>
+
+        {/* Application Insights (KQL) */}
+        <Section title="Azure Application Insights (KQL)" subtitle="Pull Copilot Studio and Azure AI Foundry agent telemetry directly from an Application Insights resource via its query REST API.">
+          <div className="rounded-md border border-purple-900/60 bg-purple-950/30 px-3 py-2 text-[11px] text-purple-200/90">
+            Polls <code className="text-purple-300">POST /v1/apps/&#123;app-id&#125;/query</code> with two built-in KQL queries — one for
+            <span className="text-blue-300"> Azure AI Foundry</span> agent traces, one for <span className="text-amber-300"> Copilot Studio</span> events.
+            The KQL is maintained in the backend; you only supply the resource + how to authenticate to it.
+          </div>
+
+          {/* Application ID — always required, identifies WHICH resource to query */}
+          <Field label="Application ID (always required)" value={ai.app_id} onChange={(v) => setAi({ ...ai, app_id: v })} placeholder="e.g. 00000000-0000-0000-0000-000000000000" />
+          <p className="text-[11px] text-gray-500">The App Insights resource&apos;s own ID — Portal → your Application Insights → <span className="text-gray-300">Configure ▸ API Access ▸ Application ID</span>. This is what tells the query API which resource to read; it is <span className="text-gray-300">not</span> the Entra app registration&apos;s client ID.</p>
+
+          {/* Authentication — strictly one of the two */}
+          <div className="space-y-2">
+            <span className="text-[10px] text-gray-500 uppercase tracking-wide">Authentication (pick one)</span>
+            <div className="flex gap-2">
+              {([["api_key", "API key"], ["entra", "Entra ID app registration"]] as const).map(([m, lbl]) => (
+                <button key={m} onClick={() => setAi({ ...ai, auth_method: m })}
+                  className={`px-3 py-1.5 rounded border text-xs ${ai.auth_method === m ? "border-blue-600 bg-blue-950 text-blue-200" : "border-gray-700 bg-gray-800 text-gray-400 hover:bg-gray-700"}`}>{lbl}</button>
+              ))}
+            </div>
+          </div>
+
+          {ai.auth_method === "api_key" ? (
+            <div className="space-y-1">
+              <Field label="API Key (x-api-key)" type="password" value={ai.api_key} onChange={(v) => setAi({ ...ai, api_key: v })} placeholder={aiKeyStored ? "•••••••• stored — leave blank to keep" : "App Insights API access key"} />
+              <p className="text-[11px] text-gray-500">Create under <span className="text-gray-300">API Access ▸ Create API key</span> (needs &quot;Read telemetry&quot;). Simplest for a single resource.</p>
+            </div>
+          ) : (
+            <div className="space-y-1">
+              <div className="grid grid-cols-3 gap-3">
+                <Field label="Tenant ID" value={ai.tenant_id} onChange={(v) => setAi({ ...ai, tenant_id: v })} placeholder="directory (tenant) id" />
+                <Field label="Client ID" value={ai.client_id} onChange={(v) => setAi({ ...ai, client_id: v })} placeholder="app registration client id" />
+                <Field label="Client Secret" type="password" value={ai.client_secret} onChange={(v) => setAi({ ...ai, client_secret: v })} placeholder={aiSecretStored ? "•••••••• stored" : "client secret value"} />
+              </div>
+              <p className="text-[11px] text-gray-500">The app registration only <span className="text-gray-300">authorizes</span> the call — grant its service principal the <code className="text-gray-300">Monitoring Reader</code> role on the Application Insights resource above. The Application ID still selects which resource.</p>
+            </div>
+          )}
+
+          <div className="flex items-center gap-3 flex-wrap">
+            <label className="flex items-center gap-1.5 text-xs text-gray-400">
+              <input type="checkbox" checked={ai.enabled} onChange={(e) => setAi({ ...ai, enabled: e.target.checked })} /> Enabled (poll every 120s)
+            </label>
+            <button onClick={() => runTest("appinsights", aiConfig())}
+              className="px-3 py-1.5 rounded border border-gray-700 bg-gray-800 hover:bg-gray-700 text-xs">Test Connection</button>
+            <button onClick={() => save("appinsights", ai.enabled, aiConfig())}
+              className="px-3 py-1.5 rounded border border-blue-700 bg-blue-950 hover:bg-blue-900 text-blue-200 text-xs">Save</button>
+            {saved.appinsights && <span className="text-xs text-green-400">saved ✓</span>}
+            <TestResult kind="appinsights" />
           </div>
         </Section>
 

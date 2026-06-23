@@ -356,7 +356,7 @@ export interface ToolMatrixRow {
 }
 
 // ── Integration config ─────────────────────────────────────────────────────────
-export type IntegrationKind = "otlp" | "eventhub" | "o365";
+export type IntegrationKind = "otlp" | "o365" | "appinsights";
 
 export interface IntegrationEntry {
   enabled: boolean;

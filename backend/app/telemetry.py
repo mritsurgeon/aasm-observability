@@ -42,9 +42,9 @@ log = logging.getLogger(__name__)
 router = APIRouter(prefix="/telemetry", tags=["telemetry"])
 
 REDACTED = "[REDACTED]"
-INTEGRATION_KINDS = ("otlp", "eventhub", "o365")
+INTEGRATION_KINDS = ("otlp", "o365", "appinsights")
 # Config keys that must never be returned to the client.
-_SECRET_FIELDS = {"sas_key", "client_secret", "certificate", "connection_string"}
+_SECRET_FIELDS = {"client_secret", "certificate", "api_key"}
 
 
 # ── Schema / persistence ──────────────────────────────────────────────────────
@@ -418,7 +418,7 @@ async def test_integration(kind: str, body: IntegrationConfig = Body(default=Int
     """
     Validate a connection. Uses the posted config if provided, otherwise the
     stored one. Returns {ok, detail}. Heavy SDKs are imported lazily so the app
-    runs without azure-eventhub / msal installed until an integration is used.
+    runs without msal installed until an integration is used.
     """
     if kind not in INTEGRATION_KINDS:
         raise HTTPException(400, detail=f"Unknown integration '{kind}'")
@@ -430,31 +430,13 @@ async def test_integration(kind: str, body: IntegrationConfig = Body(default=Int
     try:
         if kind == "otlp":
             return {"ok": True, "detail": "OTLP/HTTP listener is live at POST /telemetry/otlp/v1/traces"}
-        if kind == "eventhub":
-            return await _test_eventhub(cfg)
         if kind == "o365":
             return await _test_o365(cfg)
+        if kind == "appinsights":
+            return await _test_appinsights(cfg)
     except Exception as exc:
         log.warning("Integration test failed (%s): %s", kind, exc)
         return {"ok": False, "detail": str(exc)}
-
-
-async def _test_eventhub(cfg: dict[str, Any]) -> dict[str, Any]:
-    from azure.eventhub.aio import EventHubConsumerClient  # lazy import
-    conn = cfg.get("connection_string")
-    namespace = cfg.get("namespace")
-    name = cfg.get("name")
-    if conn:
-        client = EventHubConsumerClient.from_connection_string(conn, consumer_group="$Default", eventhub_name=name)
-    else:
-        from azure.identity.aio import DefaultAzureCredential
-        client = EventHubConsumerClient(
-            fully_qualified_namespace=f"{namespace}.servicebus.windows.net",
-            eventhub_name=name, consumer_group="$Default", credential=DefaultAzureCredential(),
-        )
-    async with client:
-        props = await client.get_eventhub_properties()
-    return {"ok": True, "detail": f"Connected to '{props['name']}' ({len(props['partition_ids'])} partitions)"}
 
 
 async def _test_o365(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -490,3 +472,38 @@ async def _test_o365(cfg: dict[str, Any]) -> dict[str, Any]:
                     f"{graph_resp.status_code} {graph_resp.text[:200]}")}
             detail += "; Graph enrichment token acquired (verify AiEnterpriseInteraction.Read.All is consented)"
     return {"ok": True, "detail": detail}
+
+
+async def _test_appinsights(cfg: dict[str, Any]) -> dict[str, Any]:
+    """
+    Validate the Application Insights query API by resolving auth (x-api-key or
+    Entra ID bearer) and running a trivial KQL (`print`). Surfaces the PRD's
+    403 / 429 cases with actionable detail.
+    """
+    import httpx  # already a dependency
+    from app.services.pollers import _appinsights_headers, APPINSIGHTS_QUERY_URL
+
+    app_id = cfg.get("app_id")
+    if not app_id:
+        return {"ok": False, "detail": "Application ID is required"}
+
+    async with httpx.AsyncClient(timeout=20) as http:
+        try:
+            headers = await _appinsights_headers(http, cfg)
+        except Exception as exc:
+            return {"ok": False, "detail": f"Auth failed: {exc}"}
+
+        resp = await http.post(
+            APPINSIGHTS_QUERY_URL.format(app_id=app_id),
+            json={"query": "print ok = 1"}, headers=headers,
+        )
+        if resp.status_code == 200:
+            method = cfg.get("auth_method") or ("api_key" if cfg.get("api_key") else "entra")
+            mode = "x-api-key" if method == "api_key" else "Entra ID bearer token"
+            return {"ok": True, "detail": f"Connected to Application Insights app {app_id} (auth: {mode})"}
+        if resp.status_code == 403:
+            return {"ok": False, "detail": ("403 Unauthorized — check the API key, or grant the app "
+                                            "the 'Reader' role on the App Insights resource")}
+        if resp.status_code == 429:
+            return {"ok": False, "detail": "429 Rate limited — try again shortly"}
+        return {"ok": False, "detail": f"Query failed: {resp.status_code} {resp.text[:200]}"}

@@ -280,22 +280,34 @@ def normalize_otlp(payload: dict[str, Any], default_source: AgentType = AgentTyp
     return interactions
 
 
-# ── Normalizer: Azure Event Hub (Copilot Studio / App Insights) ───────────────────
+# ── Normalizer: Azure Application Insights (KQL REST API) ─────────────────────────
 
-def normalize_eventhub(record: dict[str, Any]) -> UnifiedAgentInteraction:
+def normalize_app_insights(
+    record: dict[str, Any],
+    source: AgentType = AgentType.foundry,
+) -> UnifiedAgentInteraction:
     """
-    Map a single Application Insights / Copilot Studio record (as delivered to an
-    Event Hub) to a UnifiedAgentInteraction.
+    Map one Application Insights KQL result row to a UnifiedAgentInteraction.
 
-    App Insights flattens app-specific fields into `customDimensions`. Copilot
-    Studio writes the conversation id, bot id, prompt and response there.
+    Unlike the Event Hub feed (raw App Insights records with a nested
+    ``customDimensions`` blob), this consumes rows produced by *our own* KQL
+    queries, which ``project`` a canonical, flat set of columns (prompt,
+    completion, model, prompt_tokens, …). The contract is the column names:
+    edit the KQL freely as long as it keeps emitting these names. A nested
+    ``customDimensions`` (str or dict) is still flattened as a fallback so
+    ad-hoc queries keep working.
+
+    ``source`` tags the row as Azure AI Foundry (default) or Copilot Studio so
+    it lands under the right Unified Agent Filter.
     """
-    dims = record.get("customDimensions") or record.get("customMeasurements") or {}
+    dims = record.get("customDimensions") or {}
     if isinstance(dims, str):
         try:
             dims = json.loads(dims)
         except (json.JSONDecodeError, TypeError):
             dims = {}
+    if not isinstance(dims, dict):
+        dims = {}
 
     def pick(*keys: str) -> Optional[Any]:
         for k in keys:
@@ -305,36 +317,160 @@ def normalize_eventhub(record: dict[str, Any]) -> UnifiedAgentInteraction:
                 return dims[k]
         return None
 
-    ts_raw = pick("time", "timestamp", "TimeGenerated") or datetime.now(timezone.utc).isoformat()
+    ts_raw = pick("timestamp", "time", "TimeGenerated") or datetime.now(timezone.utc).isoformat()
+
     success = pick("success", "Success")
+    err = _as_text(pick("error", "errorMessage", "ResultDescription", "exception"))
     status = "ok"
-    if success is not None and str(success).lower() in ("false", "0"):
+    if (success is not None and str(success).lower() in ("false", "0")) or err:
         status = "error"
 
-    duration = pick("duration", "durationMs", "DurationMs")
+    duration = pick("duration_ms", "durationMs", "duration", "DurationMs")
+    latency_ms: Optional[float] = None
+    if duration not in (None, ""):
+        try:
+            latency_ms = float(duration)
+        except (TypeError, ValueError):
+            latency_ms = None
+
+    prompt_tokens = _as_int(pick("prompt_tokens", "promptTokens", "gen_ai.usage.input_tokens"))
+    completion_tokens = _as_int(pick("completion_tokens", "completionTokens", "gen_ai.usage.output_tokens"))
+    total_tokens = _as_int(pick("total_tokens", "totalTokens"))
+    if total_tokens is None and (prompt_tokens is not None or completion_tokens is not None):
+        total_tokens = (prompt_tokens or 0) + (completion_tokens or 0)
+
+    row_id = pick("id", "itemId", "interaction_id", "operation_Id", "session_id") or uuid.uuid4()
+    default_agent = "azure-ai-foundry-agent" if source == AgentType.foundry else "copilot-studio-bot"
 
     return UnifiedAgentInteraction(
-        interaction_id=str(pick("id", "operation_Id", "ConversationId") or uuid.uuid4()),
-        trace_id=_as_text(pick("operation_Id", "ConversationId", "operation_ParentId")),
-        parent_id=_as_text(pick("operation_ParentId")),
-        source=AgentType.studio,
-        agent_name=str(pick("BotName", "botName", "AppName", "cloud_RoleName") or "copilot-studio-bot"),
-        agent_id=_as_text(pick("BotId", "botId", "SchemaId")),
+        interaction_id=f"appinsights-{source.value}-{row_id}",
+        trace_id=_as_text(pick("operation_Id", "session_id", "trace_id", "ConversationId")),
+        parent_id=_as_text(pick("operation_ParentId", "parent_id")),
+        source=source,
+        agent_name=str(pick("agent_name", "AgentName", "BotName", "name", "cloud_RoleName") or default_agent),
+        agent_id=_as_text(pick("agent_id", "AgentId", "BotId", "SchemaId")),
         timestamp=_parse_dt(ts_raw),
-        user=_as_text(pick("UserId", "user_Id", "AuthenticatedUserId")),
-        application=str(pick("ChannelId", "channelId", "AppName") or "copilot-studio"),
-        operation=str(pick("name", "OperationName", "EventName") or "DialogTurn"),
-        prompt=_as_text(pick("Prompt", "prompt", "UserMessage", "Question", "message")),
-        completion=_as_text(pick("Response", "response", "BotMessage", "Answer", "reply")),
-        model=_as_text(pick("Model", "model", "DeploymentName")),
-        prompt_tokens=_as_int(pick("PromptTokens", "promptTokens")),
-        completion_tokens=_as_int(pick("CompletionTokens", "completionTokens")),
-        total_tokens=_as_int(pick("TotalTokens", "totalTokens")),
-        latency_ms=float(duration) if duration not in (None, "") else None,
+        user=_as_text(pick("user", "UserId", "user_Id", "AuthenticatedUserId")),
+        application=_as_text(pick("application", "ChannelId", "AppName", "cloud_RoleName")),
+        operation=str(pick("operation", "operation_Name", "OperationName", "EventName", "name") or "AgentRun"),
+        prompt=_flatten_gen_ai_messages(pick("prompt", "Prompt", "input", "UserMessage", "Question")),
+        completion=_flatten_gen_ai_messages(pick("completion", "Response", "output", "BotMessage", "Answer")),
+        model=_as_text(pick("model", "Model", "DeploymentName", "gen_ai.request.model")),
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+        latency_ms=latency_ms,
         status=status,
-        error=_as_text(pick("error", "ErrorMessage", "ResultDescription")) if status == "error" else None,
+        error=err if status == "error" else None,
         raw=record,
     )
+
+
+def _foundry_span_kind(op: Optional[str], span_type: Optional[str], tool: Optional[str]) -> str:
+    """Classify a Foundry dependency span for the waterfall (gen_ai conventions)."""
+    op = (op or "").lower()
+    if tool or "tool" in op:
+        return "tool"
+    if op in ("chat", "text_completion", "generate_content"):
+        return "llm"
+    if "embed" in op or "retriev" in op:
+        return "retrieval"
+    if op == "invoke_agent" or (span_type or "").lower() == "agent":
+        return "agent"
+    return "internal"
+
+
+def normalize_app_insights_foundry(rows: list[dict[str, Any]]) -> list[UnifiedAgentInteraction]:
+    """
+    Group Azure AI Foundry dependency-span rows (one per span, from FOUNDRY_KQL)
+    into one :class:`UnifiedAgentInteraction` per ``operation_Id`` — retaining the
+    full span tree on ``.spans`` so the Trace Inspector renders a waterfall, just
+    like :func:`normalize_otlp`. The root span (``invoke_agent``, or whichever
+    span's parent is outside the trace) supplies the top-level prompt/completion/
+    model/latency; tool spans become :class:`ToolInvocation` rows.
+    """
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        groups.setdefault(_as_text(r.get("operation_Id")) or str(uuid.uuid4()), []).append(r)
+
+    interactions: list[UnifiedAgentInteraction] = []
+    for op_id, spans in groups.items():
+        ids = {_as_text(s.get("id")) for s in spans}
+        trace_spans: list[TraceSpan] = []
+        tools: list[ToolInvocation] = []
+        root: Optional[dict[str, Any]] = None
+
+        for s in spans:
+            kind = _foundry_span_kind(s.get("op"), s.get("span_type"), s.get("tool"))
+            st = "error" if str(s.get("success")).lower() in ("false", "0") else "ok"
+            dur = None
+            if s.get("duration") not in (None, ""):
+                try:
+                    dur = float(s["duration"])
+                except (TypeError, ValueError):
+                    dur = None
+            trace_spans.append(TraceSpan(
+                span_id=_as_text(s.get("id")) or str(uuid.uuid4()),
+                parent_span_id=_as_text(s.get("operation_ParentId")) or None,
+                name=_as_text(s.get("name")) or kind,
+                kind=kind,
+                start_time=_parse_dt(s.get("timestamp")),
+                duration_ms=dur,
+                status=st,
+            ))
+            if kind == "tool":
+                tools.append(ToolInvocation(
+                    name=str(s.get("tool") or s.get("name") or "tool"),
+                    status=st, latency_ms=dur, span_id=_as_text(s.get("id")),
+                    parent_span_id=_as_text(s.get("operation_ParentId")) or None,
+                ))
+            parent = _as_text(s.get("operation_ParentId"))
+            is_root = (not parent) or (parent not in ids)
+            if is_root and (root is None or str(s.get("op")).lower() == "invoke_agent"):
+                root = s
+
+        if root is None:
+            root = spans[0]
+
+        def field(key: str) -> Any:
+            if root.get(key) not in (None, ""):
+                return root[key]
+            for s in spans:
+                if s.get(key) not in (None, ""):
+                    return s[key]
+            return None
+
+        pt = max((_as_int(s.get("prompt_tokens")) or 0) for s in spans)
+        ct = max((_as_int(s.get("completion_tokens")) or 0) for s in spans)
+        status = "error" if any(str(s.get("success")).lower() in ("false", "0") for s in spans) else "ok"
+        root_dur = None
+        if root.get("duration") not in (None, ""):
+            try:
+                root_dur = float(root["duration"])
+            except (TypeError, ValueError):
+                root_dur = None
+
+        interactions.append(UnifiedAgentInteraction(
+            interaction_id=f"appinsights-foundry-{op_id}",
+            trace_id=op_id,
+            source=AgentType.foundry,
+            agent_name=str(field("agent_name") or "azure-ai-foundry-agent"),
+            agent_id=_as_text(field("agent_id")),
+            timestamp=_parse_dt(field("timestamp")),
+            operation=str(field("op") or "invoke_agent"),
+            prompt=_flatten_gen_ai_messages(field("input_messages")),
+            completion=_flatten_gen_ai_messages(field("output_messages")),
+            model=_as_text(field("model")),
+            prompt_tokens=pt or None,
+            completion_tokens=ct or None,
+            total_tokens=(pt + ct) or None,
+            latency_ms=root_dur,
+            status=status,
+            tools=tools,
+            spans=sorted(trace_spans, key=lambda x: x.start_time),
+            raw={"operation_Id": op_id, "span_count": len(spans)},
+        ))
+    return interactions
 
 
 # ── Normalizer: O365 Management Activity API (M365 Copilot) ───────────────────────
@@ -413,6 +549,57 @@ def normalize_purview(event: dict[str, Any]) -> UnifiedAgentInteraction:
 
 
 # ── Small coercion helpers ────────────────────────────────────────────────────────
+
+def _flatten_gen_ai_messages(value: Any) -> Optional[str]:
+    """
+    Render a gen_ai message array as readable text.
+
+    Azure AI Foundry stores prompts/responses as the OTel gen_ai message format,
+    e.g. ``[{"role": "user", "parts": [{"type": "text", "content": "hi"}]}]``
+    (``parts`` may instead be a plain ``content`` string). We flatten that to
+    ``"user: hi"`` lines so the UI shows conversation text, not a JSON blob.
+
+    Plain strings (Copilot Studio's already-readable text) and anything that
+    isn't this shape pass straight through via :func:`_as_text`.
+    """
+    if value is None:
+        return None
+    data = value
+    if isinstance(value, str):
+        stripped = value.lstrip()
+        if not stripped.startswith(("[", "{")):
+            return value  # plain text — leave as-is
+        try:
+            data = json.loads(value)
+        except (json.JSONDecodeError, ValueError):
+            return value
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list):
+        return _as_text(data)
+
+    lines: list[str] = []
+    for msg in data:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "").strip()
+        parts = msg.get("parts", msg.get("content"))
+        texts: list[str] = []
+        if isinstance(parts, list):
+            for p in parts:
+                if isinstance(p, dict):
+                    t = p.get("content") or p.get("text")
+                    if t:
+                        texts.append(str(t))
+                elif isinstance(p, str):
+                    texts.append(p)
+        elif isinstance(parts, str):
+            texts.append(parts)
+        text = " ".join(texts).strip()
+        if text:
+            lines.append(f"{role}: {text}" if role else text)
+    return "\n\n".join(lines) if lines else _as_text(value)
+
 
 def _as_text(value: Any) -> Optional[str]:
     if value is None:

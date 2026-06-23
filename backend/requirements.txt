@@ -9,9 +9,7 @@ neo4j==5.28.1
 # OTLP listener (parse/emit OpenTelemetry traces)
 opentelemetry-sdk==1.29.0
 opentelemetry-exporter-otlp==1.29.0
-# Azure Copilot Studio logs via Event Hub
-azure-eventhub==5.12.1
-# Entra ID auth for the O365 Management Activity API
+# Entra ID auth for the O365 Management Activity API + App Insights query API
 azure-identity==1.19.0
 msal==1.31.1
 
