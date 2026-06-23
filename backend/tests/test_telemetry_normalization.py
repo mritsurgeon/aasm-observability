@@ -199,6 +199,29 @@ def test_purview_handles_missing_event_data():
     assert ix.agent_name  # never empty
 
 
+def test_purview_enriches_model_plugins_and_jailbreak():
+    """Fields the Activity API does carry but a naive map drops: model name
+    (ModelTransparencyDetails), plugins (AISystemPlugin), and jailbreak verdict."""
+    event = {
+        "Id": "evt-2", "Operation": "CopilotInteraction", "UserId": "ian@contoso.com",
+        "CopilotEventData": {
+            "AppHost": "Office",
+            "Messages": [
+                {"Id": "1", "isPrompt": True, "JailbreakDetected": True},
+                {"Id": "2", "isPrompt": False, "JailbreakDetected": False},
+            ],
+            "AISystemPlugin": [{"Id": "BingWebSearch", "Name": "BuiltIn"}],
+            "ModelTransparencyDetails": [{"ModelName": "gpt-53-medium", "ModelProviderName": "OpenAI"}],
+        },
+    }
+    ix = normalize_purview(event)
+    assert ix.application == "Office"          # read from CopilotEventData.AppHost
+    assert ix.model == "gpt-53-medium"
+    assert [t.name for t in ix.tools] == ["BuiltIn"]
+    assert ix.status == "error"                # jailbreak flagged, not a silent ok
+    assert ix.error == "Jailbreak detected"
+
+
 # ── Payload masking (Security_Admin gate) ─────────────────────────────────────
 
 def test_mask_redacts_prompt_completion_and_tool_payloads():

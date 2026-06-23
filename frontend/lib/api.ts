@@ -367,5 +367,5 @@ export type IntegrationsState = Record<IntegrationKind, IntegrationEntry>;
 
 export interface IntegrationPayload {
   enabled: boolean;
-  config:  Record<string, string>;
+  config:  Record<string, string | boolean>;
 }

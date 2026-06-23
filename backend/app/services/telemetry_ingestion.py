@@ -360,15 +360,35 @@ def normalize_purview(event: dict[str, Any]) -> UnifiedAgentInteraction:
 
     # AISystemPlugin / message context describe the host surface (Word, Teams…).
     contexts = copilot.get("Contexts") or []
-    app_host = event.get("AppHost") or (contexts[0].get("Type") if contexts else None)
+    app_host = event.get("AppHost") or copilot.get("AppHost") or (contexts[0].get("Type") if contexts else None)
 
+    # The Activity API does not carry prompt/response text (it lives in the
+    # substrate, reachable via Purview eDiscovery) — Messages only expose
+    # metadata such as the per-message jailbreak verdict.
     prompt = completion = None
+    jailbreak = False
     for m in copilot.get("Messages", []) or []:
+        jailbreak = jailbreak or bool(m.get("JailbreakDetected"))
         if m.get("isPrompt") or m.get("IsPrompt"):
             prompt = m.get("Text")
         else:
             completion = m.get("Text")
 
+    # Model name is exposed under ModelTransparencyDetails, not the usual keys.
+    model = None
+    for mt in copilot.get("ModelTransparencyDetails") or []:
+        if mt.get("ModelName"):
+            model = mt["ModelName"]
+            break
+
+    # AISystemPlugin lists the built-in/connector plugins the interaction invoked
+    # (e.g. BingWebSearch) — surface them as tool invocations.
+    tools = [
+        ToolInvocation(name=str(p.get("Name") or p.get("Id")), namespace=_as_text(p.get("Id")))
+        for p in (copilot.get("AISystemPlugin") or []) if p.get("Name") or p.get("Id")
+    ]
+
+    failed = event.get("ResultStatus") in ("Failed", "Failure")
     return UnifiedAgentInteraction(
         interaction_id=str(event.get("Id") or uuid.uuid4()),
         trace_id=_as_text(copilot.get("ThreadId") or event.get("Id")),
@@ -382,8 +402,11 @@ def normalize_purview(event: dict[str, Any]) -> UnifiedAgentInteraction:
         operation=str(event.get("Operation") or "CopilotInteraction"),
         prompt=_as_text(prompt),
         completion=_as_text(completion),
+        model=_as_text(model),
         latency_ms=None,
-        status="error" if event.get("ResultStatus") in ("Failed", "Failure") else "ok",
+        status="error" if (failed or jailbreak) else "ok",
+        error="Jailbreak detected" if jailbreak else None,
+        tools=tools,
         accessed_resources=resources,
         raw=event,
     )

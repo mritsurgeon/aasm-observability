@@ -370,6 +370,22 @@ def _redact_config(cfg: dict[str, Any]) -> dict[str, Any]:
     return {k: (REDACTED if k in _SECRET_FIELDS and v else v) for k, v in cfg.items()}
 
 
+async def _merge_stored_secrets(kind: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    """
+    Resolve a client-supplied config against what's stored: secret fields the
+    client left as the redacted placeholder (or blank) fall back to the stored
+    value so callers never need to re-enter a write-only secret to save or test.
+    """
+    pg = await get_pg()
+    stored = await pg.fetchval("SELECT config FROM integration_config WHERE kind = $1", kind) or {}
+    merged = dict(stored)
+    for k, v in cfg.items():
+        if k in _SECRET_FIELDS and v in (REDACTED, "", None):
+            continue  # keep the stored secret
+        merged[k] = v
+    return merged
+
+
 @router.get("/integrations")
 async def get_integrations():
     """Return all integration configs with secret fields redacted."""
@@ -384,13 +400,8 @@ async def save_integration(kind: str, body: IntegrationConfig):
     """Upsert an integration config. Redacted secret fields are not overwritten."""
     if kind not in INTEGRATION_KINDS:
         raise HTTPException(400, detail=f"Unknown integration '{kind}'")
+    merged = await _merge_stored_secrets(kind, body.config)
     pg = await get_pg()
-    existing = await pg.fetchval("SELECT config FROM integration_config WHERE kind = $1", kind)
-    merged = dict(existing or {})
-    for k, v in body.config.items():
-        if k in _SECRET_FIELDS and v == REDACTED:
-            continue  # keep the stored secret; client sent the redacted placeholder
-        merged[k] = v
     await pg.execute(
         """
         INSERT INTO integration_config (kind, config, enabled, updated_at)
@@ -412,10 +423,9 @@ async def test_integration(kind: str, body: IntegrationConfig = Body(default=Int
     if kind not in INTEGRATION_KINDS:
         raise HTTPException(400, detail=f"Unknown integration '{kind}'")
 
-    cfg = dict(body.config)
-    if not cfg or all(v == REDACTED for v in cfg.values()):
-        pg = await get_pg()
-        cfg = await pg.fetchval("SELECT config FROM integration_config WHERE kind = $1", kind) or {}
+    # Resolve redacted/blank secret fields against the stored config so the test
+    # uses the real write-only secret even when the form only echoed "[REDACTED]".
+    cfg = await _merge_stored_secrets(kind, dict(body.config))
 
     try:
         if kind == "otlp":
@@ -462,4 +472,21 @@ async def _test_o365(cfg: dict[str, Any]) -> dict[str, Any]:
         })
         if resp.status_code != 200:
             return {"ok": False, "detail": f"Token request failed: {resp.status_code} {resp.text[:200]}"}
-    return {"ok": True, "detail": "Acquired O365 Management API token via client credentials"}
+
+        detail = "Acquired O365 Management API token via client credentials"
+
+        # When Graph enrichment is on, also confirm the Graph token (which needs
+        # the separate AiEnterpriseInteraction.Read.All app role + admin consent).
+        if cfg.get("graph_enrichment"):
+            graph_resp = await http.post(token_url, data={
+                "grant_type": "client_credentials",
+                "client_id": client_id,
+                "client_secret": secret,
+                "scope": "https://graph.microsoft.com/.default",
+            })
+            if graph_resp.status_code != 200:
+                return {"ok": False, "detail": (
+                    "O365 token OK, but Graph token failed: "
+                    f"{graph_resp.status_code} {graph_resp.text[:200]}")}
+            detail += "; Graph enrichment token acquired (verify AiEnterpriseInteraction.Read.All is consented)"
+    return {"ok": True, "detail": detail}

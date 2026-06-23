@@ -198,29 +198,58 @@ function spreadAround(
 // ── Orphan detection ───────────────────────────────────────────────────────────
 
 /**
- * BFS from collapsingId: find all descendants that would become orphaned
- * (every path to them passes through nodes already being removed).
- * collapsingId itself is NOT included in the result.
+ * Find every node that becomes orphaned when `collapsingId`'s subtree is folded
+ * back in. A descendant is orphaned when, after cutting the collapsing node's
+ * outgoing edges, it can no longer reach any anchor (top-level :Agent root)
+ * through the graph treated as undirected.
+ *
+ * Why undirected: M365 Copilot subtrees attach a :User via an *inbound* edge
+ * (User)-[:INITIATED]->(Interaction). A purely forward walk that only checks
+ * `e.source === parent` mistakes that User for a surviving parent of the
+ * Interaction, so nothing collapses. Flooding undirected from the anchors after
+ * severing the collapsing node treats those inbound-only children correctly.
+ * collapsingId itself is never returned (it stays, reachable as/from an anchor).
  */
-function findOrphanedDescendants(collapsingId: string, allEdges: Edge[]): Set<string> {
-  const toRemove = new Set<string>();
-  const queue    = [collapsingId];
+function findOrphanedDescendants(
+  collapsingId: string,
+  allEdges: Edge[],
+  allNodes: Node[],
+): Set<string> {
+  const anchors = new Set(
+    allNodes
+      .filter((n) => (n.data as Record<string, unknown>).label === "Agent")
+      .map((n) => n.id),
+  );
 
+  // Undirected adjacency, omitting edges leaving the collapsing node so its
+  // subtree is severed from it (and thus from the anchors, unless it is also
+  // anchored elsewhere — e.g. a node shared with another expanded agent).
+  const adj = new Map<string, Set<string>>();
+  const link = (a: string, b: string) => {
+    if (!adj.has(a)) adj.set(a, new Set());
+    adj.get(a)!.add(b);
+  };
+  for (const e of allEdges) {
+    if (e.source === collapsingId) continue;
+    link(e.source, e.target);
+    link(e.target, e.source);
+  }
+
+  // Flood from every anchor; anything left unreached is orphaned.
+  const reachable = new Set<string>(anchors);
+  const queue = [...anchors];
   while (queue.length > 0) {
-    const parentId = queue.shift()!;
-    for (const edge of allEdges.filter((e) => e.source === parentId)) {
-      const childId = edge.target;
-      if (toRemove.has(childId)) continue;
-      const survivingParents = allEdges.filter(
-        (e) => e.target === childId && e.source !== parentId && !toRemove.has(e.source),
-      );
-      if (survivingParents.length === 0) {
-        toRemove.add(childId);
-        queue.push(childId);
-      }
+    const id = queue.shift()!;
+    for (const nb of adj.get(id) ?? []) {
+      if (!reachable.has(nb)) { reachable.add(nb); queue.push(nb); }
     }
   }
-  return toRemove;
+
+  const orphans = new Set<string>();
+  for (const n of allNodes) {
+    if (n.id !== collapsingId && !reachable.has(n.id)) orphans.add(n.id);
+  }
+  return orphans;
 }
 
 // ── Detail panel ───────────────────────────────────────────────────────────────
@@ -503,7 +532,7 @@ export function AgentGraph({ eventCount }: Props) {
       // ── AGENT ──────────────────────────────────────────────────────────────
       if (label === "Agent") {
         if (expandedNodes.has(nodeId)) {
-          const orphans = findOrphanedDescendants(nodeId, allEdgesRef.current);
+          const orphans = findOrphanedDescendants(nodeId, allEdgesRef.current, allNodesRef.current);
           allNodesRef.current = allNodesRef.current.filter((n) => !orphans.has(n.id));
           allEdgesRef.current = allEdgesRef.current.filter(
             (e) => !orphans.has(e.source) && !orphans.has(e.target),
@@ -526,7 +555,11 @@ export function AgentGraph({ eventCount }: Props) {
           const parentPos = allNodesRef.current.find((n) => n.id === nodeId)?.position
             ?? clickedNode.position;
 
-          const newSessions = result.nodes.filter((n) => n.label === "Session");
+          // Children may be :Session (RUNS) for foundry/custom agents OR the
+          // unified-telemetry subtree (:Interaction/:Resource/:Tool/:User) for
+          // M365 Copilot agents — render every child the API returns, not just
+          // sessions, so Copilot agents expand instead of appearing inert.
+          const newSessions = result.nodes.filter((n) => n.id !== nodeId);
           const spreadPos   = spreadAround(parentPos, newSessions.length, 300);
           const existingIds = new Set(allNodesRef.current.map((n) => n.id));
 
@@ -567,7 +600,7 @@ export function AgentGraph({ eventCount }: Props) {
       // ── SESSION ────────────────────────────────────────────────────────────
       } else if (label === "Session") {
         if (expandedNodes.has(nodeId)) {
-          const orphans = findOrphanedDescendants(nodeId, allEdgesRef.current);
+          const orphans = findOrphanedDescendants(nodeId, allEdgesRef.current, allNodesRef.current);
           allNodesRef.current = allNodesRef.current.filter((n) => !orphans.has(n.id));
           allEdgesRef.current = allEdgesRef.current.filter(
             (e) => !orphans.has(e.source) && !orphans.has(e.target),

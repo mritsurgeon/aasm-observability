@@ -74,19 +74,24 @@ export default function IntegrationsPage() {
   const base = useApiBase();
   const [state, setState] = useState<IntegrationsState | null>(null);
   const [eh, setEh]   = useState({ enabled: false, namespace: "", name: "", connection_string: "" });
-  const [o3, setO3]   = useState({ enabled: false, tenant_id: "", client_id: "", client_secret: "" });
+  const [o3, setO3]   = useState({ enabled: false, tenant_id: "", client_id: "", client_secret: "", graph_enrichment: false });
   const [test, setTest] = useState<Record<string, TestState>>({});
   const [saved, setSaved] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     api.getIntegrations().then((s) => {
       setState(s);
-      setEh({ enabled: s.eventhub.enabled, namespace: s.eventhub.config.namespace ?? "", name: s.eventhub.config.name ?? "", connection_string: s.eventhub.config.connection_string ?? "" });
-      setO3({ enabled: s.o365.enabled, tenant_id: s.o365.config.tenant_id ?? "", client_id: s.o365.config.client_id ?? "", client_secret: s.o365.config.client_secret ?? "" });
+      // Secrets come back as the "[REDACTED]" placeholder. Never load that into
+      // the input — an empty field means "keep the stored secret" on save/test.
+      setEh({ enabled: s.eventhub.enabled, namespace: s.eventhub.config.namespace ?? "", name: s.eventhub.config.name ?? "", connection_string: "" });
+      setO3({ enabled: s.o365.enabled, tenant_id: s.o365.config.tenant_id ?? "", client_id: s.o365.config.client_id ?? "", client_secret: "", graph_enrichment: !!s.o365.config.graph_enrichment });
     }).catch(() => {});
   }, []);
 
-  const runTest = async (kind: IntegrationKind, config: Record<string, string>) => {
+  const ehSecretStored = !!state?.eventhub.config.connection_string;
+  const o3SecretStored = !!state?.o365.config.client_secret;
+
+  const runTest = async (kind: IntegrationKind, config: Record<string, string | boolean>) => {
     setTest((t) => ({ ...t, [kind]: "loading" }));
     try {
       const r = await api.testIntegration(kind, { enabled: true, config });
@@ -96,7 +101,7 @@ export default function IntegrationsPage() {
     }
   };
 
-  const save = async (kind: IntegrationKind, enabled: boolean, config: Record<string, string>) => {
+  const save = async (kind: IntegrationKind, enabled: boolean, config: Record<string, string | boolean>) => {
     await api.saveIntegration(kind, { enabled, config });
     setSaved((s) => ({ ...s, [kind]: true }));
     setTimeout(() => setSaved((s) => ({ ...s, [kind]: false })), 2000);
@@ -186,7 +191,7 @@ using var tracer = Sdk.CreateTracerProviderBuilder()
             <Field label="Namespace" value={eh.namespace} onChange={(v) => setEh({ ...eh, namespace: v })} placeholder="my-namespace" />
             <Field label="Event Hub Name" value={eh.name} onChange={(v) => setEh({ ...eh, name: v })} placeholder="copilot-studio-logs" />
           </div>
-          <Field label="Connection String / SAS Key" type="password" value={eh.connection_string} onChange={(v) => setEh({ ...eh, connection_string: v })} placeholder="Endpoint=sb://…;SharedAccessKey=…" />
+          <Field label="Connection String / SAS Key" type="password" value={eh.connection_string} onChange={(v) => setEh({ ...eh, connection_string: v })} placeholder={ehSecretStored ? "•••••••• stored — leave blank to keep" : "Endpoint=sb://…;SharedAccessKey=…"} />
           <div className="flex items-center gap-3 flex-wrap">
             <label className="flex items-center gap-1.5 text-xs text-gray-400">
               <input type="checkbox" checked={eh.enabled} onChange={(e) => setEh({ ...eh, enabled: e.target.checked })} /> Enabled (poll continuously)
@@ -206,15 +211,22 @@ using var tracer = Sdk.CreateTracerProviderBuilder()
             <Field label="Tenant ID" value={o3.tenant_id} onChange={(v) => setO3({ ...o3, tenant_id: v })} placeholder="00000000-0000-0000-0000-000000000000" />
             <Field label="Client ID" value={o3.client_id} onChange={(v) => setO3({ ...o3, client_id: v })} placeholder="App registration client id" />
           </div>
-          <Field label="Client Secret / Certificate" type="password" value={o3.client_secret} onChange={(v) => setO3({ ...o3, client_secret: v })} placeholder="client secret value" />
+          <Field label="Client Secret / Certificate" type="password" value={o3.client_secret} onChange={(v) => setO3({ ...o3, client_secret: v })} placeholder={o3SecretStored ? "•••••••• stored — leave blank to keep" : "client secret value"} />
           <p className="text-[11px] text-gray-500">Requires Tenant Admin consent for the <code className="text-gray-300">ActivityFeed.Read</code> permission on the app registration.</p>
+          <label className="flex items-start gap-2 text-xs text-gray-400 rounded border border-gray-800 bg-gray-900/40 p-2">
+            <input type="checkbox" className="mt-0.5" checked={o3.graph_enrichment} onChange={(e) => setO3({ ...o3, graph_enrichment: e.target.checked })} />
+            <span>
+              <span className="text-gray-300">Enrich with Microsoft Graph</span> — fetch the actual prompt &amp; response text the audit feed omits, via <code className="text-gray-300">getAllEnterpriseInteractions</code>.
+              <span className="block text-[11px] text-gray-500 mt-0.5">Needs the additional <code className="text-gray-300">AiEnterpriseInteraction.Read.All</code> application permission (admin consent) and an active Copilot license. Without it, ingestion falls back to metadata-only.</span>
+            </span>
+          </label>
           <div className="flex items-center gap-3 flex-wrap">
             <label className="flex items-center gap-1.5 text-xs text-gray-400">
               <input type="checkbox" checked={o3.enabled} onChange={(e) => setO3({ ...o3, enabled: e.target.checked })} /> Enabled (poll every 60s)
             </label>
-            <button onClick={() => runTest("o365", { tenant_id: o3.tenant_id, client_id: o3.client_id, client_secret: o3.client_secret })}
+            <button onClick={() => runTest("o365", { tenant_id: o3.tenant_id, client_id: o3.client_id, client_secret: o3.client_secret, graph_enrichment: o3.graph_enrichment })}
               className="px-3 py-1.5 rounded border border-gray-700 bg-gray-800 hover:bg-gray-700 text-xs">Validate OAuth</button>
-            <button onClick={() => save("o365", o3.enabled, { tenant_id: o3.tenant_id, client_id: o3.client_id, client_secret: o3.client_secret })}
+            <button onClick={() => save("o365", o3.enabled, { tenant_id: o3.tenant_id, client_id: o3.client_id, client_secret: o3.client_secret, graph_enrichment: o3.graph_enrichment })}
               className="px-3 py-1.5 rounded border border-blue-700 bg-blue-950 hover:bg-blue-900 text-blue-200 text-xs">Save</button>
             {saved.o365 && <span className="text-xs text-green-400">saved ✓</span>}
             <TestResult kind="o365" />
