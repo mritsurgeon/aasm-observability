@@ -255,7 +255,15 @@ async def graph_agent_sessions(agent_id: str):
             """
             MATCH (a:Agent {agent_id: $agent_id})
             OPTIONAL MATCH (a)-[:RUNS]->(sess:Session)
-            RETURN a, sess
+            // Unified-telemetry agents (M365 Copilot, foundry, …) attach their
+            // activity as HANDLED->Interaction, not RUNS->Session. Pull that
+            // subtree too — with each interaction's grounding, tools and user —
+            // so a single expand reveals the full picture.
+            OPTIONAL MATCH (a)-[:HANDLED]->(ix:Interaction)
+            OPTIONAL MATCH (ix)-[:GROUNDED_ON]->(res:Resource)
+            OPTIONAL MATCH (ix)-[:INVOKED]->(tool:Tool)
+            OPTIONAL MATCH (u:User)-[:INITIATED]->(ix)
+            RETURN a, sess, ix, res, tool, u
             """,
             agent_id=agent_id,
         )
@@ -266,6 +274,19 @@ async def graph_agent_sessions(agent_id: str):
             if record["sess"]:
                 _add_node(nodes, record["sess"], "Session")
                 edges.append(_edge(record["a"], record["sess"], "RUNS"))
+            ix = record["ix"]
+            if ix:
+                _add_node(nodes, ix, "Interaction")
+                edges.append(_edge(record["a"], ix, "HANDLED"))
+                if record["res"]:
+                    _add_node(nodes, record["res"], "Resource")
+                    edges.append(_edge(ix, record["res"], "GROUNDED_ON"))
+                if record["tool"]:
+                    _add_node(nodes, record["tool"], "Tool")
+                    edges.append(_edge(ix, record["tool"], "INVOKED"))
+                if record["u"]:
+                    _add_node(nodes, record["u"], "User")
+                    edges.append(_edge(record["u"], ix, "INITIATED"))
 
         if not found:
             raise HTTPException(404, detail=f"Agent '{agent_id}' not found")
@@ -399,6 +420,10 @@ def _node_display(neo4j_node, label: str) -> str:
         or props.get("session_id")
         or props.get("name")
         or props.get("host")
+        or props.get("user")
+        or props.get("operation")        # Interaction nodes
+        or props.get("key")              # Resource nodes
+        or props.get("interaction_id")
         or label
     )
 

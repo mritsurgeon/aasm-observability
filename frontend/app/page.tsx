@@ -31,6 +31,49 @@ const TYPE_COLORS: Record<string, string> = {
   vector_db: "text-cyan-400",
 };
 
+// ── Live-stream row chips ─────────────────────────────────────────────────────
+// Column 1 is a short, color-coded pill: the platform/source for agent_interaction
+// rows (M365/Studio/Foundry/Custom), or the event kind for raw SDK events.
+const SOURCE_CHIP: Record<string, string> = {
+  m365:    "text-orange-300 border-orange-500/40 bg-orange-500/10",
+  studio:  "text-purple-300 border-purple-500/40 bg-purple-500/10",
+  foundry: "text-blue-300 border-blue-500/40 bg-blue-500/10",
+  custom:  "text-emerald-300 border-emerald-500/40 bg-emerald-500/10",
+};
+const SOURCE_LABEL: Record<string, string> = {
+  m365: "M365", studio: "Studio", foundry: "Foundry", custom: "Custom",
+};
+const TYPE_CHIP: Record<string, { label: string; cls: string }> = {
+  tool_call: { label: "Tool",    cls: "text-yellow-300 border-yellow-500/40 bg-yellow-500/10" },
+  llm_call:  { label: "LLM",     cls: "text-blue-300 border-blue-500/40 bg-blue-500/10" },
+  memory:    { label: "Memory",  cls: "text-purple-300 border-purple-500/40 bg-purple-500/10" },
+  api_call:  { label: "API",     cls: "text-green-300 border-green-500/40 bg-green-500/10" },
+  network:   { label: "Network", cls: "text-orange-300 border-orange-500/40 bg-orange-500/10" },
+  vector_db: { label: "Vector",  cls: "text-cyan-300 border-cyan-500/40 bg-cyan-500/10" },
+};
+const _NEUTRAL_CHIP = "text-gray-400 border-gray-600 bg-gray-700/30";
+
+function streamChip(ev: WsEvent): { label: string; cls: string } {
+  if (ev.type === "agent_interaction") {
+    const src = String(ev.data?.source ?? "custom");
+    return { label: SOURCE_LABEL[src] ?? src, cls: SOURCE_CHIP[src] ?? _NEUTRAL_CHIP };
+  }
+  return TYPE_CHIP[ev.type] ?? { label: ev.type, cls: _NEUTRAL_CHIP };
+}
+
+// Column 2: a concise operation/event label.
+const OP_LABEL: Record<string, string> = {
+  CopilotInteraction: "Interaction",
+  DialogTurn:         "Dialog turn",
+  chat_message:       "chat msg",
+  llm_response:       "response",
+};
+function streamOp(ev: WsEvent): string {
+  const n = ev.data?.name ?? ev.data?.agent_name ?? ev.data?.agent_id ?? "—";
+  const s = String(n);
+  return OP_LABEL[s] ?? s;
+}
+
 // ── Empty state ─────────────────────────────────────────────────────────────
 function EmptyState() {
   return (
@@ -938,6 +981,7 @@ export default function Dashboard() {
                     {[...filteredEvents].reverse().slice(0, 100).map((ev, i) => {
                       const hasError = !!(ev.data?.metadata as Record<string, unknown>)?.error;
                       const isSelected = selectedEvent === ev;
+                      const chip = streamChip(ev);
                       return (
                         <button
                           key={i}
@@ -946,15 +990,15 @@ export default function Dashboard() {
                             isSelected ? "bg-gray-700/60" : "hover:bg-gray-800/60"
                           }`}
                         >
-                          <span className={`font-mono font-semibold w-20 flex-shrink-0 ${TYPE_COLORS[ev.type] || "text-gray-400"}`}>
-                            {ev.type}
+                          <span className={`font-mono font-semibold text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded border w-[4.5rem] flex-shrink-0 text-center truncate ${chip.cls}`}>
+                            {chip.label}
                           </span>
-                          <span className="text-gray-300 font-mono flex-1 truncate">
-                            {(ev.data?.name as string) || (ev.data?.agent_id as string) || "—"}
+                          <span className="text-gray-200 font-mono flex-1 truncate">
+                            {streamOp(ev)}
                           </span>
                           {hasError && <span className="text-red-500 text-[10px] flex-shrink-0">ERR</span>}
-                          <span className="text-gray-600 flex-shrink-0 hidden sm:block">
-                            {(ev.data?.agent_id as string)?.slice(0, 14)}
+                          <span className="text-gray-500 font-mono flex-shrink-0 hidden sm:block truncate max-w-[10rem]">
+                            {(ev.data?.agent_id as string)?.slice(0, 22)}
                           </span>
                           <span className="text-gray-700 flex-shrink-0 font-mono">
                             <ClientTime date={ev.timestamp} />

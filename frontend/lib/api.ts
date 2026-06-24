@@ -332,6 +332,8 @@ export interface UnifiedInteraction {
   tools:             ToolInvocation[];
   accessed_resources: AccessedResource[];
   spans:             TraceSpan[];
+  /** Present when a Copilot Studio turn was merged from both the audit + App Insights feeds */
+  merged_sources?:   AgentSource[];
 }
 
 export interface InteractionsResponse {
@@ -356,7 +358,7 @@ export interface ToolMatrixRow {
 }
 
 // ── Integration config ─────────────────────────────────────────────────────────
-export type IntegrationKind = "otlp" | "eventhub" | "o365";
+export type IntegrationKind = "otlp" | "o365" | "appinsights";
 
 export interface IntegrationEntry {
   enabled: boolean;
@@ -367,5 +369,5 @@ export type IntegrationsState = Record<IntegrationKind, IntegrationEntry>;
 
 export interface IntegrationPayload {
   enabled: boolean;
-  config:  Record<string, string>;
+  config:  Record<string, string | boolean>;
 }

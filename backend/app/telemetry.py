@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from datetime import datetime
 from typing import Any, Optional
 
 from fastapi import APIRouter, Body, HTTPException, Query
@@ -42,9 +44,9 @@ log = logging.getLogger(__name__)
 router = APIRouter(prefix="/telemetry", tags=["telemetry"])
 
 REDACTED = "[REDACTED]"
-INTEGRATION_KINDS = ("otlp", "eventhub", "o365")
+INTEGRATION_KINDS = ("otlp", "o365", "appinsights")
 # Config keys that must never be returned to the client.
-_SECRET_FIELDS = {"sas_key", "client_secret", "certificate", "connection_string"}
+_SECRET_FIELDS = {"client_secret", "certificate", "api_key"}
 
 
 # ── Schema / persistence ──────────────────────────────────────────────────────
@@ -126,12 +128,26 @@ async def store_interaction(interaction: UnifiedAgentInteraction, broadcast: boo
     await neo4j_client.write_interaction(neo4j, interaction)
 
     if broadcast:
+        # Shape this like the SDK events so the Live Event Stream renders it with an
+        # agent + label + detail (it reads data.name / data.agent_id / data.metadata)
+        # instead of a blank "agent_interaction" row.
         await event_bus.emit("agent_interaction", {
             "interaction_id": interaction.interaction_id,
-            "source": interaction.source.value,
+            "agent_id": interaction.agent_id or interaction.agent_name,
             "agent_name": interaction.agent_name,
+            "name": interaction.operation or interaction.agent_name,
+            "source": interaction.source.value,
             "status": interaction.status,
             "timestamp": interaction.timestamp.isoformat(),
+            "metadata": {k: v for k, v in {
+                "source": interaction.source.value,
+                "operation": interaction.operation,
+                "model": interaction.model,
+                "status": interaction.status,
+                "user": interaction.user,
+                "total_tokens": interaction.total_tokens,
+                "latency_ms": interaction.latency_ms,
+            }.items() if v is not None},
         })
 
 
@@ -255,6 +271,100 @@ async def ingest_interaction(interaction: UnifiedAgentInteraction):
     return {"interaction_id": interaction.interaction_id}
 
 
+# ── Copilot Studio cross-feed de-duplication ─────────────────────────────────────
+# A Copilot Studio turn is captured by BOTH the O365 audit (source=m365, grounding/
+# DLP) and App Insights (source=studio, prompt/response/latency). They share no key,
+# so this is a best-effort heuristic merge: same canonical agent + same user, with
+# timestamps within tolerance, paired nearest-in-time and each row used once. It runs
+# at READ time only — the underlying rows are never mutated, so the tolerance is safe
+# to tune and the merge is reversible (dedupe=false returns the raw feeds).
+
+_STUDIO_MERGE_TOLERANCE_S = 120
+_GUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+
+
+def _user_guid(payload: dict[str, Any]) -> Optional[str]:
+    """Entra object id for cross-feed user matching: the audit feed carries it as
+    UserKey; the studio feed embeds it in 'pva-studio<guid>'."""
+    raw = payload.get("raw") or {}
+    for cand in (raw.get("UserKey"), payload.get("user"), raw.get("UserId")):
+        if isinstance(cand, str):
+            m = _GUID_RE.search(cand)
+            if m:
+                return m.group(0).lower()
+    return None
+
+
+def _payload_ts(payload: dict[str, Any]) -> Optional[datetime]:
+    v = payload.get("timestamp")
+    if isinstance(v, str):
+        try:
+            return datetime.fromisoformat(v.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    return None
+
+
+def _merge_studio_pair(studio: dict[str, Any], audit: dict[str, Any]) -> dict[str, Any]:
+    """Combine an App Insights (content-rich) and an O365 audit (governance-rich)
+    payload for the same turn: studio wins on content, audit contributes grounding,
+    plugins and any error/jailbreak verdict. Both raw payloads are retained."""
+    merged = dict(studio)
+    for f in ("prompt", "completion", "model", "latency_ms",
+              "prompt_tokens", "completion_tokens", "total_tokens"):
+        if merged.get(f) in (None, "") and audit.get(f) not in (None, ""):
+            merged[f] = audit[f]
+    audit_res = audit.get("accessed_resources") or []
+    if audit_res:
+        merged["accessed_resources"] = (merged.get("accessed_resources") or []) + audit_res
+    seen = {t.get("name") for t in (merged.get("tools") or [])}
+    merged["tools"] = (merged.get("tools") or []) + [
+        t for t in (audit.get("tools") or []) if t.get("name") not in seen
+    ]
+    if audit.get("status") == "error":
+        merged["status"] = "error"
+        merged["error"] = merged.get("error") or audit.get("error")
+    merged["merged_sources"] = ["studio", "m365"]
+    merged["raw"] = {"studio": studio.get("raw"), "m365": audit.get("raw")}
+    return merged
+
+
+def _merge_copilot_studio_dupes(payloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse the same Copilot Studio turn captured by both feeds. Non-Studio rows
+    (and feeds present on only one side) pass through unchanged."""
+    studio, audit, result = [], [], []
+    for p in payloads:
+        aid = p.get("agent_id") or ""
+        if isinstance(aid, str) and aid.startswith("copilot-studio:") and p.get("source") in ("studio", "m365"):
+            (studio if p.get("source") == "studio" else audit).append(p)
+        else:
+            result.append(p)
+
+    used: set[int] = set()
+    for s in studio:
+        st, key = _payload_ts(s), (s.get("agent_id"), _user_guid(s))
+        best, best_dt = None, None
+        for i, a in enumerate(audit):
+            if i in used or (a.get("agent_id"), _user_guid(a)) != key:
+                continue
+            at = _payload_ts(a)
+            if st is None or at is None:
+                continue
+            dt = abs((st - at).total_seconds())
+            if dt <= _STUDIO_MERGE_TOLERANCE_S and (best_dt is None or dt < best_dt):
+                best, best_dt = i, dt
+        if best is not None:
+            used.add(best)
+            result.append(_merge_studio_pair(s, audit[best]))
+        else:
+            result.append(s)
+    result.extend(a for i, a in enumerate(audit) if i not in used)
+    result.sort(key=lambda p: p.get("timestamp") or "", reverse=True)
+    return result
+
+
 # ── Query endpoints ──────────────────────────────────────────────────────────--
 
 @router.get("/interactions")
@@ -263,6 +373,7 @@ async def list_interactions(
     agent_name: Optional[str] = Query(None),
     status:     Optional[str] = Query(None),
     reveal:     bool = Query(False, description="Reveal prompt/completion (Security_Admin only)"),
+    dedupe:     bool = Query(True, description="Merge the same Copilot Studio turn captured by both the audit (m365) and App Insights (studio) feeds"),
     limit:      int = Query(100, le=1000),
 ):
     """Unified, filterable interaction feed. Powers the Telemetry dashboard."""
@@ -281,7 +392,10 @@ async def list_interactions(
         f"SELECT payload FROM agent_interactions {where} ORDER BY timestamp DESC LIMIT ${len(params)}",
         *params,
     )
-    interactions = [_mask(r["payload"], reveal) for r in rows]
+    payloads = [r["payload"] for r in rows]
+    if dedupe:
+        payloads = _merge_copilot_studio_dupes(payloads)
+    interactions = [_mask(p, reveal) for p in payloads]
     return {"count": len(interactions), "reveal": reveal, "interactions": interactions}
 
 
@@ -370,6 +484,22 @@ def _redact_config(cfg: dict[str, Any]) -> dict[str, Any]:
     return {k: (REDACTED if k in _SECRET_FIELDS and v else v) for k, v in cfg.items()}
 
 
+async def _merge_stored_secrets(kind: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    """
+    Resolve a client-supplied config against what's stored: secret fields the
+    client left as the redacted placeholder (or blank) fall back to the stored
+    value so callers never need to re-enter a write-only secret to save or test.
+    """
+    pg = await get_pg()
+    stored = await pg.fetchval("SELECT config FROM integration_config WHERE kind = $1", kind) or {}
+    merged = dict(stored)
+    for k, v in cfg.items():
+        if k in _SECRET_FIELDS and v in (REDACTED, "", None):
+            continue  # keep the stored secret
+        merged[k] = v
+    return merged
+
+
 @router.get("/integrations")
 async def get_integrations():
     """Return all integration configs with secret fields redacted."""
@@ -384,13 +514,8 @@ async def save_integration(kind: str, body: IntegrationConfig):
     """Upsert an integration config. Redacted secret fields are not overwritten."""
     if kind not in INTEGRATION_KINDS:
         raise HTTPException(400, detail=f"Unknown integration '{kind}'")
+    merged = await _merge_stored_secrets(kind, body.config)
     pg = await get_pg()
-    existing = await pg.fetchval("SELECT config FROM integration_config WHERE kind = $1", kind)
-    merged = dict(existing or {})
-    for k, v in body.config.items():
-        if k in _SECRET_FIELDS and v == REDACTED:
-            continue  # keep the stored secret; client sent the redacted placeholder
-        merged[k] = v
     await pg.execute(
         """
         INSERT INTO integration_config (kind, config, enabled, updated_at)
@@ -407,44 +532,25 @@ async def test_integration(kind: str, body: IntegrationConfig = Body(default=Int
     """
     Validate a connection. Uses the posted config if provided, otherwise the
     stored one. Returns {ok, detail}. Heavy SDKs are imported lazily so the app
-    runs without azure-eventhub / msal installed until an integration is used.
+    runs without msal installed until an integration is used.
     """
     if kind not in INTEGRATION_KINDS:
         raise HTTPException(400, detail=f"Unknown integration '{kind}'")
 
-    cfg = dict(body.config)
-    if not cfg or all(v == REDACTED for v in cfg.values()):
-        pg = await get_pg()
-        cfg = await pg.fetchval("SELECT config FROM integration_config WHERE kind = $1", kind) or {}
+    # Resolve redacted/blank secret fields against the stored config so the test
+    # uses the real write-only secret even when the form only echoed "[REDACTED]".
+    cfg = await _merge_stored_secrets(kind, dict(body.config))
 
     try:
         if kind == "otlp":
             return {"ok": True, "detail": "OTLP/HTTP listener is live at POST /telemetry/otlp/v1/traces"}
-        if kind == "eventhub":
-            return await _test_eventhub(cfg)
         if kind == "o365":
             return await _test_o365(cfg)
+        if kind == "appinsights":
+            return await _test_appinsights(cfg)
     except Exception as exc:
         log.warning("Integration test failed (%s): %s", kind, exc)
         return {"ok": False, "detail": str(exc)}
-
-
-async def _test_eventhub(cfg: dict[str, Any]) -> dict[str, Any]:
-    from azure.eventhub.aio import EventHubConsumerClient  # lazy import
-    conn = cfg.get("connection_string")
-    namespace = cfg.get("namespace")
-    name = cfg.get("name")
-    if conn:
-        client = EventHubConsumerClient.from_connection_string(conn, consumer_group="$Default", eventhub_name=name)
-    else:
-        from azure.identity.aio import DefaultAzureCredential
-        client = EventHubConsumerClient(
-            fully_qualified_namespace=f"{namespace}.servicebus.windows.net",
-            eventhub_name=name, consumer_group="$Default", credential=DefaultAzureCredential(),
-        )
-    async with client:
-        props = await client.get_eventhub_properties()
-    return {"ok": True, "detail": f"Connected to '{props['name']}' ({len(props['partition_ids'])} partitions)"}
 
 
 async def _test_o365(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -462,4 +568,56 @@ async def _test_o365(cfg: dict[str, Any]) -> dict[str, Any]:
         })
         if resp.status_code != 200:
             return {"ok": False, "detail": f"Token request failed: {resp.status_code} {resp.text[:200]}"}
-    return {"ok": True, "detail": "Acquired O365 Management API token via client credentials"}
+
+        detail = "Acquired O365 Management API token via client credentials"
+
+        # When Graph enrichment is on, also confirm the Graph token (which needs
+        # the separate AiEnterpriseInteraction.Read.All app role + admin consent).
+        if cfg.get("graph_enrichment"):
+            graph_resp = await http.post(token_url, data={
+                "grant_type": "client_credentials",
+                "client_id": client_id,
+                "client_secret": secret,
+                "scope": "https://graph.microsoft.com/.default",
+            })
+            if graph_resp.status_code != 200:
+                return {"ok": False, "detail": (
+                    "O365 token OK, but Graph token failed: "
+                    f"{graph_resp.status_code} {graph_resp.text[:200]}")}
+            detail += "; Graph enrichment token acquired (verify AiEnterpriseInteraction.Read.All is consented)"
+    return {"ok": True, "detail": detail}
+
+
+async def _test_appinsights(cfg: dict[str, Any]) -> dict[str, Any]:
+    """
+    Validate the Application Insights query API by resolving auth (x-api-key or
+    Entra ID bearer) and running a trivial KQL (`print`). Surfaces the PRD's
+    403 / 429 cases with actionable detail.
+    """
+    import httpx  # already a dependency
+    from app.services.pollers import _appinsights_headers, APPINSIGHTS_QUERY_URL
+
+    app_id = cfg.get("app_id")
+    if not app_id:
+        return {"ok": False, "detail": "Application ID is required"}
+
+    async with httpx.AsyncClient(timeout=20) as http:
+        try:
+            headers = await _appinsights_headers(http, cfg)
+        except Exception as exc:
+            return {"ok": False, "detail": f"Auth failed: {exc}"}
+
+        resp = await http.post(
+            APPINSIGHTS_QUERY_URL.format(app_id=app_id),
+            json={"query": "print ok = 1"}, headers=headers,
+        )
+        if resp.status_code == 200:
+            method = cfg.get("auth_method") or ("api_key" if cfg.get("api_key") else "entra")
+            mode = "x-api-key" if method == "api_key" else "Entra ID bearer token"
+            return {"ok": True, "detail": f"Connected to Application Insights app {app_id} (auth: {mode})"}
+        if resp.status_code == 403:
+            return {"ok": False, "detail": ("403 Unauthorized — check the API key, or grant the app "
+                                            "the 'Reader' role on the App Insights resource")}
+        if resp.status_code == 429:
+            return {"ok": False, "detail": "429 Rate limited — try again shortly"}
+        return {"ok": False, "detail": f"Query failed: {resp.status_code} {resp.text[:200]}"}
