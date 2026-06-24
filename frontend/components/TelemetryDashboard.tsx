@@ -130,12 +130,21 @@ function InteractionDetail({ id, reveal }: { id: string; reveal: boolean }) {
 }
 
 // ── Main dashboard ───────────────────────────────────────────────────────────--
-export function TelemetryDashboard() {
+export function TelemetryDashboard({
+  agentName: agentNameProp = "", source: sourceProp = "",
+}: { agentName?: string; source?: AgentSource | "" } = {}) {
   const [view, setView]           = useState<View>("feed");
-  const [source, setSource]       = useState<AgentSource | "">("");
-  const [agentName, setAgentName] = useState("");
+  const [source, setSource]       = useState<AgentSource | "">(sourceProp);
+  const [agentName, setAgentName] = useState(agentNameProp);
   const [securityAdmin, setSecurityAdmin] = useState(false);
   const [reveal, setReveal]       = useState(false);
+
+  // When embedded in Investigate, the focused agent/source drives the filter.
+  const scoped = !!agentNameProp;
+  useEffect(() => {
+    setSource(sourceProp);
+    setAgentName(agentNameProp);
+  }, [sourceProp, agentNameProp]);
 
   const [agents, setAgents]             = useState<TelemetryAgent[]>([]);
   const [interactions, setInteractions] = useState<UnifiedInteraction[]>([]);
@@ -182,7 +191,14 @@ export function TelemetryDashboard() {
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between flex-wrap gap-2">
-        <h1 className="text-lg font-semibold">AI Telemetry</h1>
+        <div className="flex items-center gap-2">
+          <h1 className="text-lg font-semibold">AI Telemetry</h1>
+          {scoped && (
+            <span className="text-[10px] px-2 py-0.5 rounded-full bg-blue-950 border border-blue-800 text-blue-300 font-mono">
+              scoped: {agentNameProp}
+            </span>
+          )}
+        </div>
         <span className="text-xs text-gray-500">{interactions.length} interactions</span>
       </div>
 
