@@ -13,6 +13,8 @@ from app.services.telemetry_ingestion import (
     normalize_purview,
     normalize_app_insights,
     normalize_app_insights_foundry,
+    copilot_studio_bot_name,
+    copilot_studio_agent_id,
     _flatten_gen_ai_messages,
     _otlp_attrs,
     _nano_to_dt,
@@ -318,6 +320,42 @@ def test_purview_handles_missing_event_data():
     assert ix.agent_name  # never empty
 
 
+def test_copilot_studio_bot_name_extraction():
+    ai = "Copilot.Studio.Default-db36848a-130e-491f-bd34-51cd52ac8608-crf91_SalesAgent"
+    assert copilot_studio_bot_name(ai) == "SalesAgent"
+    assert copilot_studio_bot_name("M365Chat") is None      # not a Studio identity
+    assert copilot_studio_bot_name(None) is None
+
+
+def test_copilot_studio_identity_unifies_across_feeds():
+    """A Copilot Studio bot from the O365 audit (m365) and from App Insights
+    (studio) must collapse onto one agent identity (name + canonical agent_id),
+    while each keeps its own source."""
+    audit = normalize_purview({
+        "Id": "evt-x", "Operation": "CopilotInteraction", "UserId": "ian@aperaturelabs.biz",
+        "AppHost": "Copilot Studio",
+        "AppIdentity": "Copilot.Studio.Default-db36848a-130e-491f-bd34-51cd52ac8608-crf91_SalesAgent",
+        "CopilotEventData": {"ThreadId": "19:abc@thread.v2"},
+    })
+    studio = normalize_app_insights(
+        {"id": "r1", "agent_name": "SalesAgent", "user": "pva-studio874ea89c", "operation": "DialogTurn"},
+        source=AgentType.studio,
+    )
+    assert audit.source == AgentType.m365 and studio.source == AgentType.studio
+    assert audit.agent_name == "SalesAgent" == studio.agent_name
+    assert audit.agent_id == studio.agent_id == copilot_studio_agent_id("SalesAgent")
+    assert audit.agent_id == "copilot-studio:salesagent"
+
+
+def test_app_insights_foundry_keeps_native_agent_id():
+    """The canonical-key rewrite is Studio-only; Foundry keeps its own agent_id."""
+    ix = normalize_app_insights(
+        {"id": "f1", "agent_name": "FinanceAgent", "agent_id": "FinanceAgent:2"},
+        source=AgentType.foundry,
+    )
+    assert ix.agent_id == "FinanceAgent:2"
+
+
 def test_purview_enriches_model_plugins_and_jailbreak():
     """Fields the Activity API does carry but a naive map drops: model name
     (ModelTransparencyDetails), plugins (AISystemPlugin), and jailbreak verdict."""
@@ -361,6 +399,49 @@ def test_mask_reveal_passthrough():
     from app.telemetry import _mask
     payload = {"prompt": "hi", "completion": "yo", "tools": []}
     assert _mask(payload, reveal=True) == payload
+
+
+# ── Copilot Studio cross-feed de-duplication ──────────────────────────────────
+
+def test_merge_copilot_studio_dupes_pairs_nearest_and_preserves_distinct():
+    from app.telemetry import _merge_copilot_studio_dupes
+    guid = "874ea89c-f2fa-4e93-a778-f74b2a3280b7"
+    payloads = [
+        {"interaction_id": "s1", "source": "studio", "agent_id": "copilot-studio:salesagent",
+         "user": f"pva-studio{guid}", "timestamp": "2026-06-23T15:46:31+00:00",
+         "prompt": "hi", "completion": "hello", "latency_ms": 28482, "accessed_resources": [], "tools": [],
+         "raw": {"operation_Id": "183d"}},
+        # same turn via audit → merges into s1 (grounding + DLP)
+        {"interaction_id": "m1", "source": "m365", "agent_id": "copilot-studio:salesagent",
+         "user": "ian@aperaturelabs.biz", "timestamp": "2026-06-23T15:46:31+00:00",
+         "prompt": None, "completion": None, "accessed_resources": [{"name": "Q3.docx"}], "tools": [],
+         "status": "ok", "raw": {"UserKey": guid}},
+        # a DIFFERENT turn 11s earlier must NOT be consumed by the merge
+        {"interaction_id": "m2", "source": "m365", "agent_id": "copilot-studio:salesagent",
+         "user": "ian@aperaturelabs.biz", "timestamp": "2026-06-23T15:46:20+00:00",
+         "accessed_resources": [], "tools": [], "status": "ok", "raw": {"UserKey": guid}},
+        {"interaction_id": "f1", "source": "foundry", "agent_id": "FinanceAgent:2",
+         "timestamp": "2026-06-23T15:00:00+00:00"},
+    ]
+    out = {p["interaction_id"]: p for p in _merge_copilot_studio_dupes(payloads)}
+    assert set(out) == {"s1", "m2", "f1"}                 # m1 folded into s1
+    assert out["s1"]["merged_sources"] == ["studio", "m365"]
+    assert out["s1"]["prompt"] == "hi"                    # studio content kept
+    assert len(out["s1"]["accessed_resources"]) == 1      # audit grounding merged in
+    assert "merged_sources" not in out["m2"]              # distinct turn untouched
+
+
+def test_merge_skips_when_outside_time_tolerance():
+    from app.telemetry import _merge_copilot_studio_dupes
+    guid = "874ea89c-f2fa-4e93-a778-f74b2a3280b7"
+    payloads = [
+        {"interaction_id": "s1", "source": "studio", "agent_id": "copilot-studio:salesagent",
+         "user": f"pva-studio{guid}", "timestamp": "2026-06-23T15:46:31+00:00", "tools": []},
+        {"interaction_id": "m1", "source": "m365", "agent_id": "copilot-studio:salesagent",
+         "user": "ian@x", "timestamp": "2026-06-23T15:40:00+00:00", "tools": [], "raw": {"UserKey": guid}},
+    ]
+    out = _merge_copilot_studio_dupes(payloads)
+    assert len(out) == 2                                  # ~6min apart > tolerance → no merge
 
 
 # ── SDK → unified telemetry bridge ────────────────────────────────────────────

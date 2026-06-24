@@ -429,8 +429,14 @@ function computeVisibleGraph(
       };
     });
 
+  // Only render an edge when BOTH endpoints actually exist as nodes. This is the
+  // safety net against "fragment" edges/labels left behind on collapse — an edge
+  // whose node was removed (or that the API returned without its node) would
+  // otherwise render as a line/label converging on an empty point.
+  const presentIds = new Set(allNodes.map((n) => n.id));
   const visibleEdges = allEdges
-    .filter((e) => visibleIds.has(e.source) && visibleIds.has(e.target))
+    .filter((e) => presentIds.has(e.source) && presentIds.has(e.target)
+                && visibleIds.has(e.source) && visibleIds.has(e.target))
     .map((e) => {
       const dimmed = activePath.size > 0 && (!activePath.has(e.source) || !activePath.has(e.target));
       return {
@@ -534,9 +540,14 @@ export function AgentGraph({ eventCount }: Props) {
         if (expandedNodes.has(nodeId)) {
           const orphans = findOrphanedDescendants(nodeId, allEdgesRef.current, allNodesRef.current);
           allNodesRef.current = allNodesRef.current.filter((n) => !orphans.has(n.id));
-          allEdgesRef.current = allEdgesRef.current.filter(
-            (e) => !orphans.has(e.source) && !orphans.has(e.target),
-          );
+          {
+            // Drop edges to removed nodes, plus any already-dangling edge (an edge
+            // whose endpoint node is gone) so nothing renders as a stray fragment.
+            const present = new Set(allNodesRef.current.map((n) => n.id));
+            allEdgesRef.current = allEdgesRef.current.filter(
+              (e) => present.has(e.source) && present.has(e.target),
+            );
+          }
           setExpandedNodes((prev) => {
             const next = new Set(prev); next.delete(nodeId);
             orphans.forEach((id) => next.delete(id)); return next;
@@ -560,18 +571,21 @@ export function AgentGraph({ eventCount }: Props) {
           // M365 Copilot agents — render every child the API returns, not just
           // sessions, so Copilot agents expand instead of appearing inert.
           const newSessions = result.nodes.filter((n) => n.id !== nodeId);
-          const spreadPos   = spreadAround(parentPos, newSessions.length, 300);
           const existingIds = new Set(allNodesRef.current.map((n) => n.id));
+          // Spread only the genuinely-new children, and index the spread positions
+          // off that same array — mixing the full list with the filtered list
+          // misplaced nodes (piling them up). Widen the fan as the child count
+          // grows so a large subtree doesn't overlap into a blob.
+          const trulyNew  = newSessions.filter((n) => !existingIds.has(n.id));
+          const spreadPos = spreadAround(parentPos, trulyNew.length, Math.max(300, trulyNew.length * 26));
 
           // Spawn new nodes at parent position — CSS transition animates the settle
-          const newRfNodes: Node[] = newSessions
-            .filter((n) => !existingIds.has(n.id))
-            .map((n): Node => ({
-              id: n.id, type: "graphNode",
-              position: { ...parentPos },
-              style: { transition: "transform 0.45s ease-out" },
-              data: { ...n.data, label: n.label, display: n.display },
-            }));
+          const newRfNodes: Node[] = trulyNew.map((n): Node => ({
+            id: n.id, type: "graphNode",
+            position: { ...parentPos },
+            style: { transition: "transform 0.45s ease-out" },
+            data: { ...n.data, label: n.label, display: n.display },
+          }));
 
           const existingEdgeIds = new Set(allEdgesRef.current.map((e) => e.id));
           const newRfEdges = result.edges.filter((e) => !existingEdgeIds.has(e.id)).map(toRfEdge);
@@ -583,7 +597,7 @@ export function AgentGraph({ eventCount }: Props) {
 
           // Re-heat: settle nodes to spread positions after one paint frame
           const spreadMap = new Map(
-            newSessions.filter((n) => !existingIds.has(n.id)).map((n, i) => [n.id, spreadPos[i]]),
+            trulyNew.map((n, i) => [n.id, spreadPos[i]]),
           );
           setTimeout(() => {
             allNodesRef.current = allNodesRef.current.map((n) =>
@@ -602,9 +616,14 @@ export function AgentGraph({ eventCount }: Props) {
         if (expandedNodes.has(nodeId)) {
           const orphans = findOrphanedDescendants(nodeId, allEdgesRef.current, allNodesRef.current);
           allNodesRef.current = allNodesRef.current.filter((n) => !orphans.has(n.id));
-          allEdgesRef.current = allEdgesRef.current.filter(
-            (e) => !orphans.has(e.source) && !orphans.has(e.target),
-          );
+          {
+            // Drop edges to removed nodes, plus any already-dangling edge (an edge
+            // whose endpoint node is gone) so nothing renders as a stray fragment.
+            const present = new Set(allNodesRef.current.map((n) => n.id));
+            allEdgesRef.current = allEdgesRef.current.filter(
+              (e) => present.has(e.source) && present.has(e.target),
+            );
+          }
           setExpandedNodes((prev) => {
             const next = new Set(prev); next.delete(nodeId);
             orphans.forEach((id) => next.delete(id)); return next;
@@ -624,17 +643,16 @@ export function AgentGraph({ eventCount }: Props) {
             ?? clickedNode.position;
 
           const resources   = result.nodes.filter((n) => n.label !== "Session");
-          const spreadPos   = spreadAround(parentPos, resources.length, 280);
           const existingIds = new Set(allNodesRef.current.map((n) => n.id));
+          const trulyNew    = resources.filter((n) => !existingIds.has(n.id));
+          const spreadPos   = spreadAround(parentPos, trulyNew.length, Math.max(280, trulyNew.length * 26));
 
-          const newRfNodes: Node[] = resources
-            .filter((n) => !existingIds.has(n.id))
-            .map((n): Node => ({
-              id: n.id, type: "graphNode",
-              position: { ...parentPos },
-              style: { transition: "transform 0.45s ease-out" },
-              data: { ...n.data, label: n.label, display: n.display },
-            }));
+          const newRfNodes: Node[] = trulyNew.map((n): Node => ({
+            id: n.id, type: "graphNode",
+            position: { ...parentPos },
+            style: { transition: "transform 0.45s ease-out" },
+            data: { ...n.data, label: n.label, display: n.display },
+          }));
 
           const existingEdgeIds = new Set(allEdgesRef.current.map((e) => e.id));
           const newRfEdges = result.edges.filter((e) => !existingEdgeIds.has(e.id)).map(toRfEdge);
@@ -654,7 +672,7 @@ export function AgentGraph({ eventCount }: Props) {
 
           // Re-heat: settle resource nodes to spread positions
           const spreadMap = new Map(
-            resources.filter((n) => !existingIds.has(n.id)).map((n, i) => [n.id, spreadPos[i]]),
+            trulyNew.map((n, i) => [n.id, spreadPos[i]]),
           );
           setTimeout(() => {
             allNodesRef.current = allNodesRef.current.map((n) =>

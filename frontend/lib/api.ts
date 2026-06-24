@@ -332,6 +332,8 @@ export interface UnifiedInteraction {
   tools:             ToolInvocation[];
   accessed_resources: AccessedResource[];
   spans:             TraceSpan[];
+  /** Present when a Copilot Studio turn was merged from both the audit + App Insights feeds */
+  merged_sources?:   AgentSource[];
 }
 
 export interface InteractionsResponse {

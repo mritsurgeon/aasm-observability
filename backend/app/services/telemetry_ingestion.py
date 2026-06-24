@@ -280,6 +280,38 @@ def normalize_otlp(payload: dict[str, Any], default_source: AgentType = AgentTyp
     return interactions
 
 
+# ── Copilot Studio identity unification ───────────────────────────────────────────
+# A Copilot Studio bot surfaces through TWO feeds: the O365 audit (source=m365,
+# AppIdentity like 'Copilot.Studio.Default-<tenant>-<env>_SalesAgent') and App
+# Insights (source=studio, agent_name/BotName='SalesAgent'). Canonicalize both
+# onto one agent identity so they collapse to a single agent in the graph and the
+# Unified Agent Filter, while each interaction keeps its own `source` badge.
+
+_COPILOT_STUDIO_PREFIX = "Copilot.Studio."
+
+
+def copilot_studio_bot_name(app_identity: Optional[str]) -> Optional[str]:
+    """
+    Extract the bot name from a Copilot Studio AppIdentity, e.g.
+    'Copilot.Studio.Default-<tenant>-<env>_SalesAgent' -> 'SalesAgent'.
+    Returns None when the identity isn't a Copilot Studio one. The bot name is
+    the trailing '_'-delimited segment (the schema name in the audit feed).
+    """
+    if not app_identity or not app_identity.startswith(_COPILOT_STUDIO_PREFIX):
+        return None
+    name = app_identity.rsplit("_", 1)[-1].strip()
+    return name or None
+
+
+def copilot_studio_agent_id(bot_name: str) -> str:
+    """
+    Canonical agent key shared by both feeds for the same Studio bot, so the
+    graph (keyed on agent_id) and the agent list collapse them to one agent.
+    Case-insensitive on the name to absorb display/schema casing differences.
+    """
+    return f"copilot-studio:{bot_name.strip().lower()}"
+
+
 # ── Normalizer: Azure Application Insights (KQL REST API) ─────────────────────────
 
 def normalize_app_insights(
@@ -341,14 +373,21 @@ def normalize_app_insights(
 
     row_id = pick("id", "itemId", "interaction_id", "operation_Id", "session_id") or uuid.uuid4()
     default_agent = "azure-ai-foundry-agent" if source == AgentType.foundry else "copilot-studio-bot"
+    agent_name = str(pick("agent_name", "AgentName", "BotName", "name", "cloud_RoleName") or default_agent)
+    # Copilot Studio bots get a shared canonical agent_id so this feed collapses
+    # with the O365 audit (m365) feed onto one agent; Foundry keeps its native id.
+    if source == AgentType.studio:
+        agent_id = copilot_studio_agent_id(agent_name)
+    else:
+        agent_id = _as_text(pick("agent_id", "AgentId", "BotId", "SchemaId"))
 
     return UnifiedAgentInteraction(
         interaction_id=f"appinsights-{source.value}-{row_id}",
         trace_id=_as_text(pick("operation_Id", "session_id", "trace_id", "ConversationId")),
         parent_id=_as_text(pick("operation_ParentId", "parent_id")),
         source=source,
-        agent_name=str(pick("agent_name", "AgentName", "BotName", "name", "cloud_RoleName") or default_agent),
-        agent_id=_as_text(pick("agent_id", "AgentId", "BotId", "SchemaId")),
+        agent_name=agent_name,
+        agent_id=agent_id,
         timestamp=_parse_dt(ts_raw),
         user=_as_text(pick("user", "UserId", "user_Id", "AuthenticatedUserId")),
         application=_as_text(pick("application", "ChannelId", "AppName", "cloud_RoleName")),
@@ -524,14 +563,27 @@ def normalize_purview(event: dict[str, Any]) -> UnifiedAgentInteraction:
         for p in (copilot.get("AISystemPlugin") or []) if p.get("Name") or p.get("Id")
     ]
 
+    # A Copilot Studio bot also surfaces here (the audit AppIdentity is
+    # 'Copilot.Studio.…_<BotName>'). Canonicalize it to the same agent name/id the
+    # App Insights (studio) feed uses, so the two feeds collapse onto one agent
+    # instead of appearing as a generic "Copilot Studio" alongside the bot.
+    app_identity = _as_text(event.get("AppIdentity") or event.get("ApplicationId"))
+    studio_bot = copilot_studio_bot_name(app_identity)
+    if studio_bot:
+        agent_name = studio_bot
+        agent_id = copilot_studio_agent_id(studio_bot)
+    else:
+        agent_name = str(event.get("CopilotApp") or app_host or "M365 Copilot")
+        agent_id = app_identity
+
     failed = event.get("ResultStatus") in ("Failed", "Failure")
     return UnifiedAgentInteraction(
         interaction_id=str(event.get("Id") or uuid.uuid4()),
         trace_id=_as_text(copilot.get("ThreadId") or event.get("Id")),
         parent_id=_as_text(copilot.get("MessageId")),
         source=AgentType.m365,
-        agent_name=str(event.get("CopilotApp") or app_host or "M365 Copilot"),
-        agent_id=_as_text(event.get("AppIdentity") or event.get("ApplicationId")),
+        agent_name=agent_name,
+        agent_id=agent_id,
         timestamp=_parse_dt(event.get("CreationTime")),
         user=_as_text(event.get("UserId") or event.get("UserKey")),
         application=_as_text(app_host),

@@ -25,6 +25,7 @@ from app.services.telemetry_ingestion import (
     normalize_purview,
     normalize_app_insights,
     normalize_app_insights_foundry,
+    copilot_studio_bot_name,
     _parse_dt,
 )
 from app.services.graph_copilot import (
@@ -169,11 +170,21 @@ async def _o365_loop() -> None:
                     for blob in listing.json():
                         content = await http.get(blob["contentUri"], headers=headers)
                         for event in content.json():
-                            if event.get("Operation") == "CopilotInteraction":
-                                unified = normalize_purview(event)
-                                if graph_provider is not None:
-                                    await _enrich_from_graph(http, graph_provider, event, unified)
-                                await store_interaction(unified)
+                            if event.get("Operation") != "CopilotInteraction":
+                                continue
+                            # Copilot Studio agents are observed via the App Insights
+                            # (studio) feed, which carries their prompt/response. The
+                            # O365 audit only yields blank metadata for them and Graph
+                            # cannot enrich them (getAllEnterpriseInteractions covers
+                            # M365 Copilot, not Studio agents), so skip them here —
+                            # Graph enrichment runs for M365 Copilot only.
+                            app_identity = event.get("AppIdentity") or event.get("ApplicationId")
+                            if copilot_studio_bot_name(app_identity if isinstance(app_identity, str) else None):
+                                continue
+                            unified = normalize_purview(event)
+                            if graph_provider is not None:
+                                await _enrich_from_graph(http, graph_provider, event, unified)
+                            await store_interaction(unified)
                     next_url = listing.headers.get("NextPageUri")
             await asyncio.sleep(O365_POLL_SECONDS)
         except asyncio.CancelledError:

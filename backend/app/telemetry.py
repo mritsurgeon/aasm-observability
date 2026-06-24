@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from datetime import datetime
 from typing import Any, Optional
 
 from fastapi import APIRouter, Body, HTTPException, Query
@@ -126,12 +128,26 @@ async def store_interaction(interaction: UnifiedAgentInteraction, broadcast: boo
     await neo4j_client.write_interaction(neo4j, interaction)
 
     if broadcast:
+        # Shape this like the SDK events so the Live Event Stream renders it with an
+        # agent + label + detail (it reads data.name / data.agent_id / data.metadata)
+        # instead of a blank "agent_interaction" row.
         await event_bus.emit("agent_interaction", {
             "interaction_id": interaction.interaction_id,
-            "source": interaction.source.value,
+            "agent_id": interaction.agent_id or interaction.agent_name,
             "agent_name": interaction.agent_name,
+            "name": interaction.operation or interaction.agent_name,
+            "source": interaction.source.value,
             "status": interaction.status,
             "timestamp": interaction.timestamp.isoformat(),
+            "metadata": {k: v for k, v in {
+                "source": interaction.source.value,
+                "operation": interaction.operation,
+                "model": interaction.model,
+                "status": interaction.status,
+                "user": interaction.user,
+                "total_tokens": interaction.total_tokens,
+                "latency_ms": interaction.latency_ms,
+            }.items() if v is not None},
         })
 
 
@@ -255,6 +271,100 @@ async def ingest_interaction(interaction: UnifiedAgentInteraction):
     return {"interaction_id": interaction.interaction_id}
 
 
+# ── Copilot Studio cross-feed de-duplication ─────────────────────────────────────
+# A Copilot Studio turn is captured by BOTH the O365 audit (source=m365, grounding/
+# DLP) and App Insights (source=studio, prompt/response/latency). They share no key,
+# so this is a best-effort heuristic merge: same canonical agent + same user, with
+# timestamps within tolerance, paired nearest-in-time and each row used once. It runs
+# at READ time only — the underlying rows are never mutated, so the tolerance is safe
+# to tune and the merge is reversible (dedupe=false returns the raw feeds).
+
+_STUDIO_MERGE_TOLERANCE_S = 120
+_GUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+
+
+def _user_guid(payload: dict[str, Any]) -> Optional[str]:
+    """Entra object id for cross-feed user matching: the audit feed carries it as
+    UserKey; the studio feed embeds it in 'pva-studio<guid>'."""
+    raw = payload.get("raw") or {}
+    for cand in (raw.get("UserKey"), payload.get("user"), raw.get("UserId")):
+        if isinstance(cand, str):
+            m = _GUID_RE.search(cand)
+            if m:
+                return m.group(0).lower()
+    return None
+
+
+def _payload_ts(payload: dict[str, Any]) -> Optional[datetime]:
+    v = payload.get("timestamp")
+    if isinstance(v, str):
+        try:
+            return datetime.fromisoformat(v.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    return None
+
+
+def _merge_studio_pair(studio: dict[str, Any], audit: dict[str, Any]) -> dict[str, Any]:
+    """Combine an App Insights (content-rich) and an O365 audit (governance-rich)
+    payload for the same turn: studio wins on content, audit contributes grounding,
+    plugins and any error/jailbreak verdict. Both raw payloads are retained."""
+    merged = dict(studio)
+    for f in ("prompt", "completion", "model", "latency_ms",
+              "prompt_tokens", "completion_tokens", "total_tokens"):
+        if merged.get(f) in (None, "") and audit.get(f) not in (None, ""):
+            merged[f] = audit[f]
+    audit_res = audit.get("accessed_resources") or []
+    if audit_res:
+        merged["accessed_resources"] = (merged.get("accessed_resources") or []) + audit_res
+    seen = {t.get("name") for t in (merged.get("tools") or [])}
+    merged["tools"] = (merged.get("tools") or []) + [
+        t for t in (audit.get("tools") or []) if t.get("name") not in seen
+    ]
+    if audit.get("status") == "error":
+        merged["status"] = "error"
+        merged["error"] = merged.get("error") or audit.get("error")
+    merged["merged_sources"] = ["studio", "m365"]
+    merged["raw"] = {"studio": studio.get("raw"), "m365": audit.get("raw")}
+    return merged
+
+
+def _merge_copilot_studio_dupes(payloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse the same Copilot Studio turn captured by both feeds. Non-Studio rows
+    (and feeds present on only one side) pass through unchanged."""
+    studio, audit, result = [], [], []
+    for p in payloads:
+        aid = p.get("agent_id") or ""
+        if isinstance(aid, str) and aid.startswith("copilot-studio:") and p.get("source") in ("studio", "m365"):
+            (studio if p.get("source") == "studio" else audit).append(p)
+        else:
+            result.append(p)
+
+    used: set[int] = set()
+    for s in studio:
+        st, key = _payload_ts(s), (s.get("agent_id"), _user_guid(s))
+        best, best_dt = None, None
+        for i, a in enumerate(audit):
+            if i in used or (a.get("agent_id"), _user_guid(a)) != key:
+                continue
+            at = _payload_ts(a)
+            if st is None or at is None:
+                continue
+            dt = abs((st - at).total_seconds())
+            if dt <= _STUDIO_MERGE_TOLERANCE_S and (best_dt is None or dt < best_dt):
+                best, best_dt = i, dt
+        if best is not None:
+            used.add(best)
+            result.append(_merge_studio_pair(s, audit[best]))
+        else:
+            result.append(s)
+    result.extend(a for i, a in enumerate(audit) if i not in used)
+    result.sort(key=lambda p: p.get("timestamp") or "", reverse=True)
+    return result
+
+
 # ── Query endpoints ──────────────────────────────────────────────────────────--
 
 @router.get("/interactions")
@@ -263,6 +373,7 @@ async def list_interactions(
     agent_name: Optional[str] = Query(None),
     status:     Optional[str] = Query(None),
     reveal:     bool = Query(False, description="Reveal prompt/completion (Security_Admin only)"),
+    dedupe:     bool = Query(True, description="Merge the same Copilot Studio turn captured by both the audit (m365) and App Insights (studio) feeds"),
     limit:      int = Query(100, le=1000),
 ):
     """Unified, filterable interaction feed. Powers the Telemetry dashboard."""
@@ -281,7 +392,10 @@ async def list_interactions(
         f"SELECT payload FROM agent_interactions {where} ORDER BY timestamp DESC LIMIT ${len(params)}",
         *params,
     )
-    interactions = [_mask(r["payload"], reveal) for r in rows]
+    payloads = [r["payload"] for r in rows]
+    if dedupe:
+        payloads = _merge_copilot_studio_dupes(payloads)
+    interactions = [_mask(p, reveal) for p in payloads]
     return {"count": len(interactions), "reveal": reveal, "interactions": interactions}
 
 
