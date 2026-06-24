@@ -24,7 +24,9 @@ EVENT_TYPES = ["tool_call", "llm_call", "memory", "api_call", "network", "vector
 @router.get("")
 async def get_heatmap(
     buckets:        int = Query(12, ge=1,  le=48),
-    bucket_minutes: int = Query(5,  ge=1,  le=60),
+    # Upper bound raised so the dashboard can render wide / "all time" windows
+    # (e.g. multi-day spans bucketed across the grid). 525600 = one year/bucket.
+    bucket_minutes: int = Query(5,  ge=1,  le=525600),
 ):
     """
     Returns rows × cols grid.

@@ -4,7 +4,9 @@
       "Read(//Users/ian/AASM - AI Agent Security Monitoring /backend/app/**)",
       "Bash(ls -la /Users/ian/ | grep -i aasm)",
       "Read(//Users/ian/**)",
-      "Bash(python3 -c \"import os; print\\(os.listdir\\('AASM - AI Agent Security Monitoring'\\)\\)\")"
+      "Bash(python3 -c \"import os; print\\(os.listdir\\('AASM - AI Agent Security Monitoring'\\)\\)\")",
+      "Bash(/tmp/aasm-venv/bin/python -m pytest backend/tests/ -q)",
+      "WebSearch"
     ],
     "additionalDirectories": [
       "/Users/ian/AASM - AI Agent Security Monitoring "

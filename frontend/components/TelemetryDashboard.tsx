@@ -130,12 +130,21 @@ function InteractionDetail({ id, reveal }: { id: string; reveal: boolean }) {
 }
 
 // ── Main dashboard ───────────────────────────────────────────────────────────--
-export function TelemetryDashboard() {
+export function TelemetryDashboard({
+  agentName: agentNameProp = "", source: sourceProp = "",
+}: { agentName?: string; source?: AgentSource | "" } = {}) {
   const [view, setView]           = useState<View>("feed");
-  const [source, setSource]       = useState<AgentSource | "">("");
-  const [agentName, setAgentName] = useState("");
+  const [source, setSource]       = useState<AgentSource | "">(sourceProp);
+  const [agentName, setAgentName] = useState(agentNameProp);
   const [securityAdmin, setSecurityAdmin] = useState(false);
   const [reveal, setReveal]       = useState(false);
+
+  // When embedded in Investigate, the focused agent/source drives the filter.
+  const scoped = !!agentNameProp;
+  useEffect(() => {
+    setSource(sourceProp);
+    setAgentName(agentNameProp);
+  }, [sourceProp, agentNameProp]);
 
   const [agents, setAgents]             = useState<TelemetryAgent[]>([]);
   const [interactions, setInteractions] = useState<UnifiedInteraction[]>([]);
@@ -162,10 +171,18 @@ export function TelemetryDashboard() {
 
   useEffect(() => { load(); }, [load]);
 
-  const agentOptions = useMemo(
-    () => agents.filter((a) => !source || a.source === source),
-    [agents, source],
-  );
+  const agentOptions = useMemo(() => {
+    const matching = agents.filter((a) => !source || a.source === source);
+    // Collapse same-named agents (e.g. a Copilot Studio bot arriving via both the
+    // m365 audit and the studio feeds) into one option with the combined count, so
+    // the filter shows one agent. Selecting it filters interactions by agent_name,
+    // which spans both feeds.
+    const byName = new Map<string, number>();
+    for (const a of matching) byName.set(a.agent_name, (byName.get(a.agent_name) ?? 0) + a.count);
+    return [...byName.entries()]
+      .map(([agent_name, count]) => ({ agent_name, count }))
+      .sort((x, y) => y.count - x.count);
+  }, [agents, source]);
   const groundingRows = useMemo(
     () => interactions.filter((i) => i.source === "m365" || i.accessed_resources.length > 0),
     [interactions],
@@ -174,7 +191,14 @@ export function TelemetryDashboard() {
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between flex-wrap gap-2">
-        <h1 className="text-lg font-semibold">AI Telemetry</h1>
+        <div className="flex items-center gap-2">
+          <h1 className="text-lg font-semibold">AI Telemetry</h1>
+          {scoped && (
+            <span className="text-[10px] px-2 py-0.5 rounded-full bg-blue-950 border border-blue-800 text-blue-300 font-mono">
+              scoped: {agentNameProp}
+            </span>
+          )}
+        </div>
         <span className="text-xs text-gray-500">{interactions.length} interactions</span>
       </div>
 
@@ -198,7 +222,7 @@ export function TelemetryDashboard() {
         >
           <option value="">All agents</option>
           {agentOptions.map((a) => (
-            <option key={`${a.source}:${a.agent_name}`} value={a.agent_name}>{a.agent_name} ({a.count})</option>
+            <option key={a.agent_name} value={a.agent_name}>{a.agent_name} ({a.count})</option>
           ))}
         </select>
 
@@ -247,8 +271,8 @@ export function TelemetryDashboard() {
               <div className="text-gray-500 text-sm p-8 text-center">No interactions yet. Send OTLP traces to <code className="text-green-400">/telemetry/otlp/v1/traces</code> or enable an integration in Settings.</div>
             ) : (
               <div className="bg-gray-900 border border-gray-700 rounded-lg overflow-hidden">
-                <div className="grid grid-cols-[5rem_1fr_8rem_6rem_5rem_4rem] gap-2 px-4 py-2 border-b border-gray-700 text-[10px] text-gray-500 uppercase tracking-wide font-semibold">
-                  <span>Type</span><span>Agent / Operation</span><span>Model</span><span>User</span><span>Latency</span><span>Status</span>
+                <div className="grid grid-cols-[5rem_1fr_7rem_7rem_6rem_5rem_4rem] gap-2 px-4 py-2 border-b border-gray-700 text-[10px] text-gray-500 uppercase tracking-wide font-semibold">
+                  <span>Type</span><span>Agent / Operation</span><span>Time</span><span>Model</span><span>User</span><span>Latency</span><span>Status</span>
                 </div>
                 <div className="divide-y divide-gray-800 max-h-[600px] overflow-y-auto">
                   {interactions.map((ix) => {
@@ -256,9 +280,16 @@ export function TelemetryDashboard() {
                     return (
                       <div key={ix.interaction_id}>
                         <button onClick={() => setOpenId(open ? null : ix.interaction_id)}
-                          className={`w-full grid grid-cols-[5rem_1fr_8rem_6rem_5rem_4rem] gap-2 px-4 py-2.5 text-xs text-left transition-colors ${open ? "bg-gray-800" : "hover:bg-gray-800/50"}`}>
-                          <SourceBadge source={ix.source} />
+                          className={`w-full grid grid-cols-[5rem_1fr_7rem_7rem_6rem_5rem_4rem] gap-2 px-4 py-2.5 text-xs text-left transition-colors ${open ? "bg-gray-800" : "hover:bg-gray-800/50"}`}>
+                          <span className="flex items-center gap-1">
+                            <SourceBadge source={ix.source} />
+                            {ix.merged_sources && (
+                              <span title={`Merged from ${ix.merged_sources.join(" + ")}`}
+                                className="text-[8px] font-mono px-1 rounded bg-amber-900/40 text-amber-300 border border-amber-800/50">+audit</span>
+                            )}
+                          </span>
                           <span className="text-gray-300 font-mono truncate">{ix.agent_name}<span className="text-gray-600"> · {ix.operation ?? "—"}</span></span>
+                          <span className="text-gray-500 font-mono truncate"><ClientTime date={ix.timestamp} /></span>
                           <span className="text-emerald-400 font-mono truncate">{ix.model ?? "—"}</span>
                           <span className="text-gray-400 font-mono truncate">{ix.user ?? "—"}</span>
                           <span className="text-gray-500 font-mono">{ix.latency_ms != null ? `${ix.latency_ms.toFixed(0)}ms` : "—"}</span>
